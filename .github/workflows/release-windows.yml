@@ -19,7 +19,7 @@ jobs:
     permissions:
       contents: write
       actions: read
-    if: github.actor == 'Anof-cyber'
+    if: github.actor == 'Anof-cyber' || github.actor == github.repository_owner
 
     steps:
     - name: Checkout code
@@ -54,6 +54,7 @@ jobs:
     - name: Upload installer to release
       run: |
         gh release upload "$env:TAG" (Get-ChildItem Windows/output/ProxyBridge-Setup-*.exe) --clobber
+        if (Test-Path "proxy-rules.ppx") { gh release upload "$env:TAG" proxy-rules.ppx --clobber }
       shell: pwsh
       env:
         GH_TOKEN: ${{ github.token }}

@@ -54,6 +54,13 @@ enum CLIProfileLoader {
 
     // an exported .pbprofile (json)
     static func parse(json data: Data) throws -> CLIProfile {
+        if let str = String(data: data, encoding: .utf8), (str.contains("<ProxifierProfile") || str.contains("<RuleList>")) {
+            let helper = PPXParserHelper()
+            let xmlParser = XMLParser(data: data)
+            xmlParser.delegate = helper
+            xmlParser.parse()
+            return CLIProfile(name: "proxy-rules", proxies: helper.proxies, rules: helper.rules, dnsEnabled: true)
+        }
         guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw CLIProfileError.invalid("The profile is not valid JSON.")
         }
@@ -149,5 +156,123 @@ enum CLIProfileLoader {
             }
         }
         return out
+    }
+}
+
+
+// Parser for Proxifier XML (.ppx) profiles
+class PPXParserHelper: NSObject, XMLParserDelegate {
+    var proxies: [CLIProxy] = []
+    var rules: [[String: Any]] = []
+
+    private var currentElement = ""
+    private var currentText = ""
+
+    // Proxy state
+    private var inProxy = false
+    private var proxyId = ""
+    private var proxyType = ""
+    private var proxyAddress = ""
+    private var proxyPort = 0
+    private var proxyUser: String?
+    private var proxyPass: String?
+    private var proxyLabel = ""
+
+    // Rule state
+    private var inRule = false
+    private var ruleEnabled = true
+    private var ruleName = ""
+    private var ruleApps = ""
+    private var ruleTargets = ""
+    private var rulePorts = ""
+    private var ruleActionType = ""
+    private var ruleActionVal = ""
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?, qualifiedName qName: String?, attributes attributeDict: [String : String] = [:]) {
+        currentElement = elementName
+        currentText = ""
+        if elementName == "Proxy" {
+            inProxy = true
+            proxyId = attributeDict["id"] ?? ""
+            proxyType = attributeDict["type"] ?? "SOCKS5"
+            proxyAddress = ""
+            proxyPort = 0
+            proxyUser = nil
+            proxyPass = nil
+            proxyLabel = ""
+        } else if elementName == "Rule" {
+            inRule = true
+            ruleEnabled = (attributeDict["enabled"]?.lowercased() != "false" && attributeDict["enabled"] != "0")
+            ruleName = ""
+            ruleApps = ""
+            ruleTargets = ""
+            rulePorts = ""
+            ruleActionType = ""
+            ruleActionVal = ""
+        } else if elementName == "Action" && inRule {
+            ruleActionType = attributeDict["type"] ?? "Direct"
+        }
+    }
+
+    func parser(_ parser: XMLParser, foundCharacters string: String) {
+        currentText += string
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+        let text = currentText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if inProxy {
+            if elementName == "Address" { proxyAddress = text }
+            else if elementName == "Port" { proxyPort = Int(text) ?? 0 }
+            else if elementName == "Label" { proxyLabel = text }
+            else if elementName == "Username" { proxyUser = text }
+            else if elementName == "Password" { proxyPass = text }
+            else if elementName == "Proxy" {
+                if !proxyAddress.isEmpty && proxyPort > 0 {
+                    let dict: [String: Any] = [
+                        "id": proxyId,
+                        "name": proxyLabel.isEmpty ? "Proxy \(proxyId)" : proxyLabel,
+                        "type": proxyType.lowercased() == "http" || proxyType.lowercased() == "https" ? "http" : "socks5",
+                        "host": proxyAddress,
+                        "port": proxyPort,
+                        "sendDomain": true,
+                        "username": proxyUser as Any,
+                        "password": proxyPass as Any
+                    ]
+                    if let data = try? JSONSerialization.data(withJSONObject: dict),
+                       let p = try? JSONDecoder().decode(CLIProxy.self, from: data) {
+                        proxies.append(p)
+                    }
+                }
+                inProxy = false
+            }
+        } else if inRule {
+            if elementName == "Name" { ruleName = text }
+            else if elementName == "Applications" { ruleApps = text.replacingOccurrences(of: "\"", with: "").replacingOccurrences(of: "'", with: "") }
+            else if elementName == "Targets" { ruleTargets = text }
+            else if elementName == "Ports" { rulePorts = text }
+            else if elementName == "Action" { ruleActionVal = text }
+            else if elementName == "Rule" {
+                let action: String
+                if ruleActionType.lowercased() == "proxy" {
+                    action = ruleActionVal.isEmpty ? (proxies.first?.id ?? "DIRECT") : ruleActionVal
+                } else if ruleActionType.lowercased() == "block" {
+                    action = "BLOCK"
+                } else {
+                    action = "DIRECT"
+                }
+                let r: [String: Any] = [
+                    "localId": UUID().uuidString,
+                    "name": ruleName,
+                    "processNames": ruleApps.isEmpty ? "*" : ruleApps,
+                    "targetHosts": ruleTargets.isEmpty ? "*" : ruleTargets,
+                    "targetPorts": rulePorts.isEmpty ? "*" : rulePorts,
+                    "protocol": "BOTH",
+                    "action": action,
+                    "enabled": ruleEnabled
+                ]
+                rules.append(r)
+                inRule = false
+            }
+        }
     }
 }

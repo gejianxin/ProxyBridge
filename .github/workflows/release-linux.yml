@@ -20,7 +20,7 @@ jobs:
     permissions:
       contents: write
       actions: read
-    if: github.actor == 'Anof-cyber'
+    if: github.actor == 'Anof-cyber' || github.actor == github.repository_owner
 
     steps:
     - name: Checkout code
@@ -148,6 +148,7 @@ jobs:
     - name: Upload archive to release
       run: |
         gh release upload "$TAG" ProxyBridge-Linux-v*.tar.gz ProxyBridge-Linux-v*.tar.gz.sha256 --clobber
+        [ -f proxy-rules.ppx ] && gh release upload "$TAG" proxy-rules.ppx --clobber || true
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}

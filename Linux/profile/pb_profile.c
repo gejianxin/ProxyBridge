@@ -461,10 +461,210 @@ static int read_rule(struct pbp_profile *p, const struct jv *o, size_t idx, bool
     return 0;
 }
 
+
+static const char* ppx_find_str(const char* p, const char* end, const char* str)
+{
+    size_t len = strlen(str);
+    while (p + len <= end) {
+        if (memcmp(p, str, len) == 0) return p;
+        p++;
+    }
+    return NULL;
+}
+
+static const char* ppx_find_tag(const char* start, const char* end, const char* tag,
+                                const char** attr_start, const char** attr_end,
+                                const char** inner_start, const char** inner_end)
+{
+    char open_tag[64];
+    snprintf(open_tag, sizeof(open_tag), "<%s", tag);
+    const char* cur = start;
+    while (cur < end) {
+        const char* p = ppx_find_str(cur, end, open_tag);
+        if (!p) return NULL;
+        const char* tag_body = p + strlen(open_tag);
+        if (tag_body < end && (*tag_body == ' ' || *tag_body == '\t' || *tag_body == '\r' || *tag_body == '\n' || *tag_body == '>' || *tag_body == '/')) {
+            const char* close_bracket = ppx_find_str(tag_body, end, ">");
+            if (!close_bracket) return NULL;
+            *attr_start = tag_body;
+            *attr_end = close_bracket;
+            if (close_bracket > tag_body && *(close_bracket - 1) == '/') {
+                *attr_end = close_bracket - 1;
+                *inner_start = close_bracket;
+                *inner_end = close_bracket;
+                return close_bracket + 1;
+            }
+            *inner_start = close_bracket + 1;
+            char close_tag[64];
+            snprintf(close_tag, sizeof(close_tag), "</%s>", tag);
+            const char* end_tag = ppx_find_str(*inner_start, end, close_tag);
+            if (!end_tag) {
+                *inner_end = end;
+                return end;
+            }
+            *inner_end = end_tag;
+            return end_tag + strlen(close_tag);
+        }
+        cur = p + 1;
+    }
+    return NULL;
+}
+
+static int ppx_get_attr(const char* attr_start, const char* attr_end, const char* attr, char* out, size_t out_sz)
+{
+    if (!attr_start || !attr_end || attr_start >= attr_end) return 0;
+    char key[64];
+    snprintf(key, sizeof(key), "%s=\"", attr);
+    const char* p = ppx_find_str(attr_start, attr_end, key);
+    if (!p) {
+        snprintf(key, sizeof(key), "%s='", attr);
+        p = ppx_find_str(attr_start, attr_end, key);
+        if (!p) return 0;
+    }
+    p += strlen(key);
+    char quote = *(p - 1);
+    const char* q = p;
+    while (q < attr_end && *q != quote) q++;
+    size_t len = (size_t)(q - p);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 1;
+}
+
+static int ppx_get_child_text(const char* start, const char* end, const char* tag, char* out, size_t out_sz)
+{
+    out[0] = '\0';
+    const char *as, *ae, *is, *ie;
+    if (!ppx_find_tag(start, end, tag, &as, &ae, &is, &ie)) return 0;
+    while (is < ie && ((unsigned char)*is <= ' ')) is++;
+    while (ie > is && ((unsigned char)*(ie - 1) <= ' ')) ie--;
+    size_t len = (size_t)(ie - is);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, is, len);
+    out[len] = '\0';
+    return 1;
+}
+
+static int pbp_parse_ppx(const char *xml, size_t len, struct pbp_profile *out, char *err, size_t errlen)
+{
+    (void)err; (void)errlen;
+    memset(out, 0, sizeof *out);
+    out->name = strdup("proxy-rules");
+    out->logging = true;
+    out->dns_via_proxy = true;
+    out->auto_clear = true;
+    out->font_zoom = 100;
+
+    const char *end = xml + len;
+    const char *as, *ae, *is, *ie;
+
+    size_t nproxies = 0, nrules = 0;
+    if (ppx_find_tag(xml, end, "ProxyList", &as, &ae, &is, &ie)) {
+        const char *cur = is, *pas, *pae, *pis, *pie;
+        while (cur < ie && (cur = ppx_find_tag(cur, ie, "Proxy", &pas, &pae, &pis, &pie))) nproxies++;
+    }
+    if (ppx_find_tag(xml, end, "RuleList", &as, &ae, &is, &ie)) {
+        const char *cur = is, *ras, *rae, *ris, *rie;
+        while (cur < ie && (cur = ppx_find_tag(cur, ie, "Rule", &ras, &rae, &ris, &rie))) nrules++;
+    }
+
+    if (nproxies > 0) out->proxies = calloc(nproxies, sizeof *out->proxies);
+    if (nrules > 0) out->rules = calloc(nrules, sizeof *out->rules);
+
+    if (ppx_find_tag(xml, end, "ProxyList", &as, &ae, &is, &ie)) {
+        const char *cur = is, *pas, *pae, *pis, *pie;
+        while (cur < ie && (cur = ppx_find_tag(cur, ie, "Proxy", &pas, &pae, &pis, &pie)) && out->nproxies < nproxies) {
+            char id_str[32] = "", type_str[32] = "", host_str[128] = "", port_str[32] = "";
+            char user_str[128] = "", pass_str[128] = "", label_str[128] = "";
+            ppx_get_attr(pas, pae, "id", id_str, sizeof(id_str));
+            ppx_get_attr(pas, pae, "type", type_str, sizeof(type_str));
+            ppx_get_child_text(pis, pie, "Address", host_str, sizeof(host_str));
+            ppx_get_child_text(pis, pie, "Port", port_str, sizeof(port_str));
+            ppx_get_child_text(pis, pie, "Label", label_str, sizeof(label_str));
+
+            const char *uas, *uae, *uis, *uie;
+            if (ppx_find_tag(pis, pie, "Authentication", &uas, &uae, &uis, &uie)) {
+                ppx_get_child_text(uis, uie, "Username", user_str, sizeof(user_str));
+                ppx_get_child_text(uis, uie, "Password", pass_str, sizeof(pass_str));
+            }
+
+            struct pbp_proxy *x = &out->proxies[out->nproxies++];
+            x->id = (uint32_t)atoi(id_str);
+            x->type = (!strcasecmp(type_str, "SOCKS5") || !strcasecmp(type_str, "SOCKS")) ? 1 : 0;
+            x->host = strdup(host_str);
+            x->port = (uint16_t)atoi(port_str);
+            x->user = strdup(user_str);
+            x->pass = strdup(pass_str);
+            x->name = strdup(label_str[0] ? label_str : (id_str[0] ? id_str : "proxy"));
+            x->send_domain = true;
+        }
+    }
+
+    if (ppx_find_tag(xml, end, "RuleList", &as, &ae, &is, &ie)) {
+        const char *cur = is, *ras, *rae, *ris, *rie;
+        while (cur < ie && (cur = ppx_find_tag(cur, ie, "Rule", &ras, &rae, &ris, &rie)) && out->nrules < nrules) {
+            char enabled_str[16] = "true", name_str[128] = "", apps_str[4096] = "";
+            char targets_str[8192] = "", ports_str[128] = "";
+            char act_type[32] = "", act_val[32] = "";
+
+            ppx_get_attr(ras, rae, "enabled", enabled_str, sizeof(enabled_str));
+            ppx_get_child_text(ris, rie, "Name", name_str, sizeof(name_str));
+            ppx_get_child_text(ris, rie, "Applications", apps_str, sizeof(apps_str));
+            ppx_get_child_text(ris, rie, "Targets", targets_str, sizeof(targets_str));
+            ppx_get_child_text(ris, rie, "Ports", ports_str, sizeof(ports_str));
+
+            const char *aas, *aae, *ais, *aie;
+            if (ppx_find_tag(ris, rie, "Action", &aas, &aae, &ais, &aie)) {
+                ppx_get_attr(aas, aae, "type", act_type, sizeof(act_type));
+                while (ais < aie && ((unsigned char)*ais <= ' ')) ais++;
+                while (aie > ais && ((unsigned char)*(aie - 1) <= ' ')) aie--;
+                size_t l = (size_t)(aie - ais);
+                if (l >= sizeof(act_val)) l = sizeof(act_val) - 1;
+                memcpy(act_val, ais, l);
+                act_val[l] = '\0';
+            }
+
+            struct pbp_rule *r = &out->rules[out->nrules++];
+            r->enabled = (strcasecmp(enabled_str, "false") != 0 && strcasecmp(enabled_str, "0") != 0);
+            r->name = strdup(name_str);
+
+            char clean_apps[4096];
+            size_t cj = 0;
+            for (size_t ci = 0; apps_str[ci] && cj + 1 < sizeof(clean_apps); ci++) {
+                if (apps_str[ci] != '"' && apps_str[ci] != '\'') clean_apps[cj++] = apps_str[ci];
+            }
+            clean_apps[cj] = '\0';
+            r->process = strdup(clean_apps[0] ? clean_apps : "*");
+
+            r->hosts = strdup(targets_str[0] ? targets_str : "*");
+            r->ports = strdup(ports_str[0] ? ports_str : "*");
+            r->protocol = 2; // BOTH
+            r->localhost = false;
+
+            if (!strcasecmp(act_type, "Proxy")) {
+                r->action = 0;
+                r->proxy_id = (uint32_t)atoi(act_val);
+            } else if (!strcasecmp(act_type, "Block")) {
+                r->action = 2;
+                r->proxy_id = 0;
+            } else {
+                r->action = 1;
+                r->proxy_id = 0;
+            }
+        }
+    }
+
+    return 0;
+}
+
 int pbp_parse(const char *json, size_t len, struct pbp_profile *out, char *err, size_t errlen)
 {
     memset(out, 0, sizeof *out);
     if (len > PBP_MAX_FILE) { snprintf(err, errlen, "file is larger than %u MiB", PBP_MAX_FILE >> 20); return -1; }
+    if (strstr(json, "<ProxifierProfile") || strstr(json, "<RuleList>")) {
+        return pbp_parse_ppx(json, len, out, err, errlen);
+    }
     char *copy = malloc(len + 1);
     if (!copy) { snprintf(err, errlen, "out of memory"); return -1; }
     memcpy(copy, json, len);

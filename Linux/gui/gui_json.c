@@ -142,3 +142,141 @@ char *rules_to_json(GList *rules, bool only_selected) {
     g_string_append(out, "\n]\n");
     return g_string_free(out, FALSE);
 }
+
+
+static const char* ppx_tag(const char* start, const char* end, const char* tag,
+                           const char** as, const char** ae, const char** is, const char** ie)
+{
+    char open_tag[64];
+    snprintf(open_tag, sizeof(open_tag), "<%s", tag);
+    const char* cur = start;
+    size_t tlen = strlen(open_tag);
+    while (cur < end) {
+        const char* p = cur;
+        while (p + tlen <= end && memcmp(p, open_tag, tlen) != 0) p++;
+        if (p + tlen > end) return NULL;
+        const char* body = p + tlen;
+        if (body < end && (*body == ' ' || *body == '\t' || *body == '\r' || *body == '\n' || *body == '>' || *body == '/')) {
+            const char* cb = body;
+            while (cb < end && *cb != '>') cb++;
+            if (cb >= end) return NULL;
+            *as = body;
+            *ae = cb;
+            if (cb > body && *(cb - 1) == '/') {
+                *ae = cb - 1;
+                *is = cb; *ie = cb;
+                return cb + 1;
+            }
+            *is = cb + 1;
+            char close_tag[64];
+            snprintf(close_tag, sizeof(close_tag), "</%s>", tag);
+            size_t clen = strlen(close_tag);
+            const char* ep = *is;
+            while (ep + clen <= end && memcmp(ep, close_tag, clen) != 0) ep++;
+            if (ep + clen > end) { *ie = end; return end; }
+            *ie = ep;
+            return ep + clen;
+        }
+        cur = p + 1;
+    }
+    return NULL;
+}
+
+static int ppx_attr(const char* as, const char* ae, const char* attr, char* out, size_t out_sz)
+{
+    if (!as || !ae || as >= ae) return 0;
+    char key[64];
+    snprintf(key, sizeof(key), "%s=\"", attr);
+    size_t klen = strlen(key);
+    const char* p = as;
+    while (p + klen <= ae && memcmp(p, key, klen) != 0) p++;
+    if (p + klen > ae) return 0;
+    p += klen;
+    const char* q = p;
+    while (q < ae && *q != '"') q++;
+    size_t len = (size_t)(q - p);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 1;
+}
+
+static int ppx_child(const char* start, const char* end, const char* tag, char* out, size_t out_sz)
+{
+    out[0] = '\0';
+    const char *as, *ae, *is, *ie;
+    if (!ppx_tag(start, end, tag, &as, &ae, &is, &ie)) return 0;
+    while (is < ie && ((unsigned char)*is <= ' ')) is++;
+    while (ie > is && ((unsigned char)*(ie - 1) <= ' ')) ie--;
+    size_t len = (size_t)(ie - is);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, is, len);
+    out[len] = '\0';
+    return 1;
+}
+
+int rules_from_xml(const char *xml, RuleImportCb cb, void *ud) {
+    int count = 0;
+    const char *end = xml + strlen(xml);
+    const char *p = xml;
+    const char *ras, *rae, *is, *ie;
+    while (p < end && (p = ppx_tag(p, end, "Rule", &ras, &rae, &is, &ie))) {
+        char enabled_str[16] = "true", name_str[128] = "", apps_str[4096] = "";
+        char targets_str[8192] = "", ports_str[128] = "";
+        char act_type[32] = "", act_val[32] = "";
+
+        ppx_attr(ras, rae, "enabled", enabled_str, sizeof(enabled_str));
+        ppx_child(is, ie, "Name", name_str, sizeof(name_str));
+        ppx_child(is, ie, "Applications", apps_str, sizeof(apps_str));
+        ppx_child(is, ie, "Targets", targets_str, sizeof(targets_str));
+        ppx_child(is, ie, "Ports", ports_str, sizeof(ports_str));
+
+        const char *aas, *aae, *ais, *aie;
+        if (ppx_tag(is, ie, "Action", &aas, &aae, &ais, &aie)) {
+            ppx_attr(aas, aae, "type", act_type, sizeof(act_type));
+            while (ais < aie && ((unsigned char)*ais <= ' ')) ais++;
+            while (aie > ais && ((unsigned char)*(aie - 1) <= ' ')) aie--;
+            size_t l = (size_t)(aie - ais);
+            if (l >= sizeof(act_val)) l = sizeof(act_val) - 1;
+            memcpy(act_val, ais, l);
+            act_val[l] = '\0';
+        }
+
+        RuleData r = {0};
+        r.name = g_strdup(name_str);
+
+        char clean_apps[4096];
+        size_t cj = 0;
+        for (size_t ci = 0; apps_str[ci] && cj + 1 < sizeof(clean_apps); ci++) {
+            if (apps_str[ci] != '"' && apps_str[ci] != '\'') clean_apps[cj++] = apps_str[ci];
+        }
+        clean_apps[cj] = '\0';
+        r.process_name = g_strdup(clean_apps[0] ? clean_apps : "*");
+
+        r.target_hosts = g_strdup(targets_str[0] ? targets_str : "*");
+        r.target_ports = g_strdup(ports_str[0] ? ports_str : "*");
+        r.protocol = RULE_PROTOCOL_BOTH;
+        r.enabled = (strcasecmp(enabled_str, "false") != 0 && strcasecmp(enabled_str, "0") != 0);
+        r.localhost = false;
+
+        if (!strcasecmp(act_type, "Proxy")) {
+            r.action = RULE_ACTION_PROXY;
+            r.proxy_name = act_val[0] ? g_strdup(act_val) : NULL;
+        } else if (!strcasecmp(act_type, "Block")) {
+            r.action = RULE_ACTION_BLOCK;
+            r.proxy_name = NULL;
+        } else {
+            r.action = RULE_ACTION_DIRECT;
+            r.proxy_name = NULL;
+        }
+
+        cb(&r, ++count, ud);
+
+        g_free(r.name);
+        g_free(r.process_name);
+        g_free(r.target_hosts);
+        g_free(r.target_ports);
+        g_free(r.proxy_name);
+    }
+    return count;
+}

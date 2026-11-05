@@ -586,8 +586,8 @@ void on_profile_import(GtkWidget *widget, gpointer data) {
     GtkWidget *dialog = gtk_file_chooser_dialog_new("Import Profile", profile_parent(), GTK_FILE_CHOOSER_ACTION_OPEN,
                                                     "Cancel", GTK_RESPONSE_CANCEL, "Import", GTK_RESPONSE_ACCEPT, NULL);
     GtkFileFilter *filter = gtk_file_filter_new();
-    gtk_file_filter_set_name(filter, "ProxyBridge profiles (*.pbprofile)");
-    gtk_file_filter_add_pattern(filter, "*.pbprofile");
+    gtk_file_filter_set_name(filter, "Proxy profiles (*.pbprofile; *.ppx)");
+    gtk_file_filter_add_pattern(filter, "*.pbprofile");\n    gtk_file_filter_add_pattern(filter, "*.ppx");
     gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), filter);
     GtkFileFilter *all = gtk_file_filter_new();
     gtk_file_filter_set_name(all, "All files");

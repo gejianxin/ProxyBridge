@@ -109,7 +109,7 @@ install_files() {
     echo "Installing ProxyBridge..."
     
     # Create directories if they don't exist
-    mkdir -p "$LIB_PATH" /usr/local/bin /etc/proxybridge
+    mkdir -p "$LIB_PATH" /usr/local/bin /etc/proxybridge /etc/proxybridge/profiles
     chmod 700 /etc/proxybridge                    # holds profiles with proxy passwords
 
     # install(1) replaces the file and sets owner and mode, so a file left by someone else is never kept
@@ -134,6 +134,11 @@ install_files() {
         command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database -q /usr/share/applications 2>/dev/null || true
     fi
     
+        if [ -f "$SCRIPT_DIR/proxy-rules.ppx" ]; then
+        echo "Installing proxy-rules.ppx to /etc/proxybridge..."
+        install -o root -g root -m 0644 "$SCRIPT_DIR/proxy-rules.ppx" /etc/proxybridge/proxy-rules.ppx
+    fi
+
     echo "Files installed"
 }
 

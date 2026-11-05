@@ -371,12 +371,26 @@ static void import_rule_cb(const RuleData *r, int index, void *ud) {
 static void on_rule_import_clicked(GtkWidget *widget, gpointer data) {
     GtkWidget *dialog = gtk_file_chooser_dialog_new("Import Rules", parent_window(), GTK_FILE_CHOOSER_ACTION_OPEN,
                                                     "_Cancel", GTK_RESPONSE_CANCEL, "_Open", GTK_RESPONSE_ACCEPT, NULL);
+    GtkFileFilter *r_filter = gtk_file_filter_new();
+    gtk_file_filter_set_name(r_filter, "Rules & Profiles (*.json; *.pbprofile; *.xml; *.ppx)");
+    gtk_file_filter_add_pattern(r_filter, "*.json");
+    gtk_file_filter_add_pattern(r_filter, "*.pbprofile");
+    gtk_file_filter_add_pattern(r_filter, "*.xml");
+    gtk_file_filter_add_pattern(r_filter, "*.ppx");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), r_filter);
+    GtkFileFilter *r_all = gtk_file_filter_new();
+    gtk_file_filter_set_name(r_all, "All Files (*.*)");
+    gtk_file_filter_add_pattern(r_all, "*");
+    gtk_file_chooser_add_filter(GTK_FILE_CHOOSER(dialog), r_all);
     if (gtk_dialog_run(GTK_DIALOG(dialog)) == GTK_RESPONSE_ACCEPT) {
         char *filename = gtk_file_chooser_get_filename(GTK_FILE_CHOOSER(dialog));
         char *content = NULL;
         if (filename && g_file_get_contents(filename, &content, NULL, NULL)) {
             ImportCtx ctx = {0, 0, g_string_new("")};
-            rules_from_json(content, import_rule_cb, &ctx);
+            if (strstr(content, "<Rule") || strstr(content, "<ProxifierProfile"))
+                rules_from_xml(content, import_rule_cb, &ctx);
+            else
+                rules_from_json(content, import_rule_cb, &ctx);
             g_free(content);
 
             if (ctx.imported > 0) { save_config(); refresh_rules_ui(); }

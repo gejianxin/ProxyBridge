@@ -94,6 +94,13 @@ Section "MainSection" SEC01
   File "..\output\ProxyBridgeSvc.exe"
   File "..\output\WinDivert.dll"
   File "..\output\WinDivert64.sys"
+  File /nonfatal "..\output\proxy-rules.ppx"
+
+  ; Install profile to APPDATA if not already present
+  SetOutPath "$APPDATA\ProxyBridge\profiles"
+  SetOverwrite off
+  SetOutPath "$INSTDIR"
+  SetOverwrite on
 
   ; The service runs as SYSTEM from this folder, so ordinary users must never be able to modify it
   ; (a folder chosen outside Program Files, e.g. D:\Tools, is usually writable by every user).
@@ -183,6 +190,7 @@ Section Uninstall
   Delete "$INSTDIR\ProxyBridgeSvc.exe"
   Delete "$INSTDIR\WinDivert.dll"
   Delete "$INSTDIR\WinDivert64.sys"
+  Delete "$INSTDIR\proxy-rules.ppx"
   Delete "$INSTDIR\uninst.exe"
 
   Delete "$SMPROGRAMS\${PRODUCT_NAME}\${PRODUCT_NAME}.lnk"

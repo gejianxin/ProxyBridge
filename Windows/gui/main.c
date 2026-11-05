@@ -604,7 +604,7 @@ static BOOL PickFile(HWND owner, BOOL save, wchar_t* path, int cch)
     path[0] = 0;
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = owner;
-    ofn.lpstrFilter = L"ProxyBridge Profile (*.pbprofile)\0*.pbprofile\0All Files\0*.*\0";
+    ofn.lpstrFilter = save ? L"ProxyBridge Profile (*.pbprofile)\0*.pbprofile\0JSON Profile (*.json)\0*.json\0All Files\0*.*\0" : L"All Supported Rules & Profiles (*.pbprofile;*.json;*.ppx;*.xml)\0*.pbprofile;*.json;*.ppx;*.xml\0JSON Rules/Profiles (*.pbprofile;*.json)\0*.pbprofile;*.json\0XML Rules/Profiles (*.ppx;*.xml)\0*.ppx;*.xml\0All Files\0*.*\0";
     ofn.lpstrFile = path; ofn.nMaxFile = cch;
     ofn.lpstrDefExt = L"pbprofile";
     ofn.Flags = save ? (OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST)

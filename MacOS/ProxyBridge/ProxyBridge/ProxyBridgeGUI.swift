@@ -200,8 +200,9 @@ struct ProxyBridgeGUIApp: App {
         panel.title = "Import Profile"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        var types: [UTType] = [.json]
-        if let pb = UTType(filenameExtension: "pbprofile") { types.insert(pb, at: 0) }
+        var types: [UTType] = [.json, .xml]
+        if let pb = UTType(filenameExtension: "pbprofile") { types.append(pb) }
+        if let ppx = UTType(filenameExtension: "ppx") { types.append(ppx) }
         panel.allowedContentTypes = types
         if panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) {
             viewModel.importProfile(from: data)

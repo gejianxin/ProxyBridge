@@ -318,6 +318,16 @@ if ($success) {
         Write-Host "`nSigning skipped (-NoSign flag)" -ForegroundColor Yellow
     }
 
+        # Copy rules profiles to output directory if present
+    $repoRoot = Resolve-Path ".."
+    foreach ($ruleFile in @("proxy-rules.ppx")) {
+        $src = Join-Path $repoRoot $ruleFile
+        if (Test-Path $src) {
+            Copy-Item $src -Destination $OutputDir -Force
+            Write-Host "  Included rule profile: $ruleFile -> $OutputDir\" -ForegroundColor Gray
+        }
+    }
+
     Write-Host "`nAll files ready in: $OutputDir\" -ForegroundColor Cyan
     Write-Host "Contents:" -ForegroundColor Yellow
     Get-ChildItem $OutputDir | ForEach-Object {

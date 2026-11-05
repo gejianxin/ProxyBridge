@@ -339,6 +339,31 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
     // create a new profile from a .pbprofile json and switch to it
     @discardableResult
     func importProfile(from data: Data) -> Bool {
+        if let str = String(data: data, encoding: .utf8), (str.contains("<ProxifierProfile") || str.contains("<RuleList>") || str.contains("<Rule")) {
+            let helper = PPXParserHelper()
+            let xmlParser = XMLParser(data: data)
+            xmlParser.delegate = helper
+            if xmlParser.parse() {
+                let name = uniqueProfileName("proxy-rules")
+                let d = UserDefaults.standard
+                if let cfgsData = try? JSONSerialization.data(withJSONObject: helper.proxies.map { [
+                    "id": $0.id, "name": $0.name, "type": $0.type, "host": $0.host, "port": $0.port,
+                    "sendDomain": $0.sendDomain, "username": $0.username as Any, "password": $0.password as Any
+                ] }) {
+                    d.set(cfgsData, forKey: profileConfigsKey(name))
+                }
+                d.set(helper.rules, forKey: profileRulesKey(name))
+                d.set(true, forKey: profileLoggingKey(name))
+                d.set(false, forKey: profileCloseKey(name))
+                d.set(false, forKey: profileStartupKey(name))
+                d.set(true, forKey: profileDNSKey(name))
+                profiles.append(name)
+                d.set(profiles, forKey: "profiles")
+                switchProfile(to: name)
+                return true
+            }
+        }
+
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
         var base = (obj["name"] as? String)?.trimmingCharacters(in: .whitespaces) ?? "Imported"
         if base.isEmpty { base = "Imported" }
@@ -347,13 +372,15 @@ class ProxyBridgeViewModel: NSObject, ObservableObject {
         let d = UserDefaults.standard
         // re-encode the configs array back to the Data form we store, ids are kept
         // so each rule's action still points at the right proxy config
-        if let configsJSON = obj["proxyConfigs"],
+        let configsJSON = obj["proxyConfigs"] ?? obj["ProxyConfigs"]
+        if let configsJSON = configsJSON,
            let configsData = try? JSONSerialization.data(withJSONObject: configsJSON) {
             d.set(configsData, forKey: profileConfigsKey(name))
         } else {
             d.removeObject(forKey: profileConfigsKey(name))
         }
-        d.set(obj["proxyRules"] as? [[String: Any]] ?? [], forKey: profileRulesKey(name))
+        let r_arr = (obj["proxyRules"] as? [[String: Any]]) ?? (obj["ProxyRules"] as? [[String: Any]]) ?? []
+        d.set(r_arr, forKey: profileRulesKey(name))
         d.set(obj["trafficLoggingEnabled"] as? Bool ?? true, forKey: profileLoggingKey(name))
         d.set(obj["closeToMenuBar"] as? Bool ?? false, forKey: profileCloseKey(name))
         d.set(obj["runAtStartup"] as? Bool ?? false, forKey: profileStartupKey(name))

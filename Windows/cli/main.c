@@ -468,6 +468,185 @@ static char* read_file_text(const char* path, size_t* out_size)
     return buf;
 }
 
+
+static const char* ppx_find_str(const char* p, const char* end, const char* str)
+{
+    size_t len = strlen(str);
+    while (p + len <= end) {
+        if (memcmp(p, str, len) == 0) return p;
+        p++;
+    }
+    return NULL;
+}
+
+static const char* ppx_find_tag(const char* start, const char* end, const char* tag,
+                                const char** attr_start, const char** attr_end,
+                                const char** inner_start, const char** inner_end)
+{
+    char open_tag[64];
+    snprintf(open_tag, sizeof(open_tag), "<%s", tag);
+    const char* cur = start;
+    while (cur < end) {
+        const char* p = ppx_find_str(cur, end, open_tag);
+        if (!p) return NULL;
+        const char* tag_body = p + strlen(open_tag);
+        if (tag_body < end && (*tag_body == ' ' || *tag_body == '\t' || *tag_body == '\r' || *tag_body == '\n' || *tag_body == '>' || *tag_body == '/')) {
+            const char* close_bracket = ppx_find_str(tag_body, end, ">");
+            if (!close_bracket) return NULL;
+            *attr_start = tag_body;
+            *attr_end = close_bracket;
+            if (close_bracket > tag_body && *(close_bracket - 1) == '/') {
+                *attr_end = close_bracket - 1;
+                *inner_start = close_bracket;
+                *inner_end = close_bracket;
+                return close_bracket + 1;
+            }
+            *inner_start = close_bracket + 1;
+            char close_tag[64];
+            snprintf(close_tag, sizeof(close_tag), "</%s>", tag);
+            const char* end_tag = ppx_find_str(*inner_start, end, close_tag);
+            if (!end_tag) {
+                *inner_end = end;
+                return end;
+            }
+            *inner_end = end_tag;
+            return end_tag + strlen(close_tag);
+        }
+        cur = p + 1;
+    }
+    return NULL;
+}
+
+static int ppx_get_attr(const char* attr_start, const char* attr_end, const char* attr, char* out, size_t out_sz)
+{
+    if (!attr_start || !attr_end || attr_start >= attr_end) return 0;
+    char key[64];
+    snprintf(key, sizeof(key), "%s=\"", attr);
+    const char* p = ppx_find_str(attr_start, attr_end, key);
+    if (!p) {
+        snprintf(key, sizeof(key), "%s='", attr);
+        p = ppx_find_str(attr_start, attr_end, key);
+        if (!p) return 0;
+    }
+    p += strlen(key);
+    char quote = *(p - 1);
+    const char* q = p;
+    while (q < attr_end && *q != quote) q++;
+    size_t len = (size_t)(q - p);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return 1;
+}
+
+static int ppx_get_child_text(const char* start, const char* end, const char* tag, char* out, size_t out_sz)
+{
+    out[0] = '\0';
+    const char *as, *ae, *is, *ie;
+    if (!ppx_find_tag(start, end, tag, &as, &ae, &is, &ie)) return 0;
+    while (is < ie && ((unsigned char)*is <= ' ')) is++;
+    while (ie > is && ((unsigned char)*(ie - 1) <= ' ')) ie--;
+    size_t len = (size_t)(ie - is);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, is, len);
+    out[len] = '\0';
+    return 1;
+}
+
+static bool load_ppx(const char* xml, PBProfile* prof)
+{
+    prof->localhost_via_proxy = 0;
+    prof->traffic_logging = 1;
+    prof->num_configs = 0;
+    prof->num_rules = 0;
+
+    const char* end = xml + strlen(xml);
+    const char *as, *ae, *is, *ie;
+
+    if (ppx_find_tag(xml, end, "ProxyList", &as, &ae, &is, &ie)) {
+        const char* cur = is;
+        const char *pas, *pae, *pis, *pie;
+        while (cur < ie && (cur = ppx_find_tag(cur, ie, "Proxy", &pas, &pae, &pis, &pie)) && prof->num_configs < MAX_PROXY_CONFIGS) {
+            char id_str[32] = "", type_str[32] = "", host_str[256] = "", port_str[32] = "";
+            char user_str[256] = "", pass_str[256] = "";
+            ppx_get_attr(pas, pae, "id", id_str, sizeof(id_str));
+            ppx_get_attr(pas, pae, "type", type_str, sizeof(type_str));
+            ppx_get_child_text(pis, pie, "Address", host_str, sizeof(host_str));
+            ppx_get_child_text(pis, pie, "Port", port_str, sizeof(port_str));
+
+            const char *uas, *uae, *uis, *uie;
+            if (ppx_find_tag(pis, pie, "Authentication", &uas, &uae, &uis, &uie)) {
+                ppx_get_child_text(uis, uie, "Username", user_str, sizeof(user_str));
+                ppx_get_child_text(uis, uie, "Password", pass_str, sizeof(pass_str));
+            }
+
+            PBProxyConfig* c = &prof->configs[prof->num_configs++];
+            c->profile_id = (uint32_t)atoi(id_str);
+            c->send_domain_to_proxy = 1;
+            c->type = (_stricmp(type_str, "SOCKS5") == 0 || _stricmp(type_str, "SOCKS") == 0) ? 1 : 0;
+            strncpy(c->host, host_str, sizeof(c->host) - 1);
+            c->port = atoi(port_str);
+            strncpy(c->username, user_str, sizeof(c->username) - 1);
+            strncpy(c->password, pass_str, sizeof(c->password) - 1);
+        }
+    }
+
+    if (ppx_find_tag(xml, end, "RuleList", &as, &ae, &is, &ie)) {
+        const char* cur = is;
+        const char *ras, *rae, *ris, *rie;
+        while (cur < ie && (cur = ppx_find_tag(cur, ie, "Rule", &ras, &rae, &ris, &rie)) && prof->num_rules < MAX_RULES) {
+            char enabled_str[16] = "true", apps_str[8192] = "", targets_str[8192] = "", ports_str[256] = "";
+            char act_type[32] = "", act_val[32] = "";
+
+            ppx_get_attr(ras, rae, "enabled", enabled_str, sizeof(enabled_str));
+            ppx_get_child_text(ris, rie, "Applications", apps_str, sizeof(apps_str));
+            ppx_get_child_text(ris, rie, "Targets", targets_str, sizeof(targets_str));
+            ppx_get_child_text(ris, rie, "Ports", ports_str, sizeof(ports_str));
+
+            const char *aas, *aae, *ais, *aie;
+            if (ppx_find_tag(ris, rie, "Action", &aas, &aae, &ais, &aie)) {
+                ppx_get_attr(aas, aae, "type", act_type, sizeof(act_type));
+                while (ais < aie && ((unsigned char)*ais <= ' ')) ais++;
+                while (aie > ais && ((unsigned char)*(aie - 1) <= ' ')) aie--;
+                size_t l = (size_t)(aie - ais);
+                if (l >= sizeof(act_val)) l = sizeof(act_val) - 1;
+                memcpy(act_val, ais, l);
+                act_val[l] = '\0';
+            }
+
+            PBRule* r = &prof->rules[prof->num_rules++];
+            r->is_enabled = (_stricmp(enabled_str, "false") != 0 && _stricmp(enabled_str, "0") != 0);
+            r->protocol = 2; // BOTH
+            r->localhost_via_proxy = 0;
+
+            char clean_apps[8192];
+            size_t cj = 0;
+            for (size_t ci = 0; apps_str[ci] && cj + 1 < sizeof(clean_apps); ci++) {
+                if (apps_str[ci] != '"' && apps_str[ci] != '\'') clean_apps[cj++] = apps_str[ci];
+            }
+            clean_apps[cj] = '\0';
+            strncpy(r->process_name, clean_apps[0] ? clean_apps : "*", sizeof(r->process_name) - 1);
+
+            strncpy(r->target_hosts, targets_str[0] ? targets_str : "*", sizeof(r->target_hosts) - 1);
+            strncpy(r->target_domains, targets_str[0] ? targets_str : "*", sizeof(r->target_domains) - 1);
+            strncpy(r->target_ports, ports_str[0] ? ports_str : "*", sizeof(r->target_ports) - 1);
+
+            if (_stricmp(act_type, "Proxy") == 0) {
+                r->action = 0; // PROXY
+                r->proxy_config_id = (uint32_t)atoi(act_val);
+            } else if (_stricmp(act_type, "Block") == 0) {
+                r->action = 2; // BLOCK
+                r->proxy_config_id = 0;
+            } else {
+                r->action = 1; // DIRECT
+                r->proxy_config_id = 0;
+            }
+        }
+    }
+
+    return (prof->num_configs > 0 || prof->num_rules > 0);
+}
+
 static bool load_profile(const char* path, PBProfile* prof)
 {
     size_t sz   = 0;
@@ -476,6 +655,13 @@ static bool load_profile(const char* path, PBProfile* prof)
     {
         fprintf(stderr, "ERROR: Cannot read profile: %s\n", path);
         return false;
+    }
+
+    if (strstr(json, "<ProxifierProfile") || strstr(json, "<RuleList>") || strstr(json, "<Rule"))
+    {
+        bool ok = load_ppx(json, prof);
+        free(json);
+        return ok;
     }
 
     char ver[32] = {0};
@@ -489,6 +675,7 @@ static bool load_profile(const char* path, PBProfile* prof)
 
     // ── ProxyConfigs ──────────────────────────────────────────────────────────
     const char* arr = jarray(json, "ProxyConfigs");
+    if (!arr) arr = jarray(json, "proxyConfigs");
     if (arr)
     {
         const char* next = arr;
@@ -534,6 +721,7 @@ static bool load_profile(const char* path, PBProfile* prof)
 
     // ── ProxyRules ────────────────────────────────────────────────────────────
     arr = jarray(json, "ProxyRules");
+    if (!arr) arr = jarray(json, "proxyRules");
     if (arr)
     {
         const char* next = arr;

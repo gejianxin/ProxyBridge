@@ -105,6 +105,7 @@ char *list_format(const char *in);      // g_free() the result
 
 char *extract_sub_json_str(const char *json, const char *key);
 int rules_from_json(const char *json, RuleImportCb cb, void *ud);
+int rules_from_xml(const char *xml, RuleImportCb cb, void *ud);
 char *rules_to_json(GList *rules, bool only_selected);
 
 // Filters of the active profile. The edit functions take ownership of the array and refresh the log view.

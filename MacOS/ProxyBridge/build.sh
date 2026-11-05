@@ -47,6 +47,12 @@ mkdir -p "$SCRIPT_DIR/build/component"
 
 cp -R "$APP_PATH" "$SCRIPT_DIR/build/component/"
 
+# Include proxy-rules in component and output
+[ -f "$SCRIPT_DIR/../../proxy-rules.ppx" ] && cp "$SCRIPT_DIR/../../proxy-rules.ppx" "$SCRIPT_DIR/output/"
+if [ -d "$SCRIPT_DIR/build/component/ProxyBridge.app/Contents/Resources" ]; then
+    [ -f "$SCRIPT_DIR/../../proxy-rules.ppx" ] && cp "$SCRIPT_DIR/../../proxy-rules.ppx" "$SCRIPT_DIR/build/component/ProxyBridge.app/Contents/Resources/"
+    fi
+
 # strip AppleDouble junk so it never lands in the payload
 dot_clean "$SCRIPT_DIR/build/component" 2>/dev/null || true
 find "$SCRIPT_DIR/build/component" -name '._*' -delete 2>/dev/null || true

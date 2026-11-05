@@ -363,7 +363,10 @@ struct ProxyRulesView: View {
         let openPanel = NSOpenPanel()
         openPanel.title = "Import Proxy Rules"
         openPanel.message = "Choose a rules file to import"
-        openPanel.allowedContentTypes = [.json]
+        var types: [UTType] = [.json, .xml]
+        if let ppx = UTType(filenameExtension: "ppx") { types.append(ppx) }
+        if let pb = UTType(filenameExtension: "pbprofile") { types.append(pb) }
+        openPanel.allowedContentTypes = types
         openPanel.allowsMultipleSelection = false
         openPanel.canChooseDirectories = false
         
@@ -376,10 +379,34 @@ struct ProxyRulesView: View {
     private func importRules(from url: URL) {
         do {
             let data = try Data(contentsOf: url)
-            let importedRules = try JSONDecoder().decode([ProxyRule].self, from: data)
-            // decode drops localId so each imported rule already has a fresh one
-            rules.append(contentsOf: importedRules)
-            saveAndSync()
+            // 1. Try XML (.ppx / .xml)
+            if let str = String(data: data, encoding: .utf8), (str.contains("<ProxifierProfile") || str.contains("<RuleList>") || str.contains("<Rule")) {
+                let helper = PPXParserHelper()
+                let xmlParser = XMLParser(data: data)
+                xmlParser.delegate = helper
+                if xmlParser.parse() && !helper.rules.isEmpty {
+                    let imported = helper.rules.map { ProxyRule(dict: $0) }
+                    rules.append(contentsOf: imported)
+                    saveAndSync()
+                    return
+                }
+            }
+            // 2. Try JSON Array [ProxyRule]
+            if let importedRules = try? JSONDecoder().decode([ProxyRule].self, from: data) {
+                rules.append(contentsOf: importedRules)
+                saveAndSync()
+                return
+            }
+            // 3. Try JSON Object { proxyRules: [...] } or { ProxyRules: [...] }
+            if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                let dicts = (obj["proxyRules"] as? [[String: Any]]) ?? (obj["ProxyRules"] as? [[String: Any]]) ?? []
+                if !dicts.isEmpty {
+                    let imported = dicts.map { ProxyRule(dict: $0) }
+                    rules.append(contentsOf: imported)
+                    saveAndSync()
+                    return
+                }
+            }
         } catch {
             print("Failed to import rules: \(error)")
         }

@@ -333,12 +333,14 @@ void PB_ProfileLoad(const wchar_t* name, PBProfile* p)
         u2w(json_str(root, "Language", "en"), p->language, 8);
 
         JVal* cfgs = json_get(root, "ProxyConfigs");
+        if (!cfgs) cfgs = json_get(root, "proxyConfigs");
         if (cfgs && cfgs->type == J_ARR)
             for (JVal* c = cfgs->child; c && p->cfgCount < PB_MAX_CFG; c = c->next)
             {
                 if (c->type != J_OBJ) continue;
                 PBConfig* cf = &p->cfg[p->cfgCount++];
                 cf->storedId = (UINT32)json_long(c, "Id", 0);
+                if (!cf->storedId) cf->storedId = (UINT32)atoi(json_str(c, "id", "0"));
                 u2w(json_str(c, "Name", ""), cf->name, 128);
                 u2w(json_str(c, "Type", "SOCKS5"), cf->type, 16);
                 u2w(json_str(c, "Host", ""), cf->host, 128);
@@ -349,14 +351,24 @@ void PB_ProfileLoad(const wchar_t* name, PBProfile* p)
             }
 
         JVal* rules = json_get(root, "ProxyRules");
+        if (!rules) rules = json_get(root, "proxyRules");
+        if (!rules && root->type == J_ARR) rules = root;
         if (rules && rules->type == J_ARR)
             for (JVal* r = rules->child; r && p->ruleCount < PB_MAX_RULE; r = r->next)
             {
                 if (r->type != J_OBJ) continue;
                 PBRule* ru = &p->rule[p->ruleCount++];
-                u2w(json_str(r, "Name", "ProxyBridge Rule"), ru->name, 128);
-                u2w(json_str(r, "ProcessName", "*"), ru->proc, PB_APPS_MAX);
-                u2w(json_str(r, "TargetPorts", "*"), ru->ports, 128);
+                const char* r_nm = json_str(r, "Name", NULL);
+                if (!r_nm) r_nm = json_str(r, "name", "ProxyBridge Rule");
+                u2w(r_nm, ru->name, 128);
+
+                const char* r_proc = json_str(r, "ProcessName", NULL);
+                if (!r_proc) r_proc = json_str(r, "processNames", "*");
+                u2w(r_proc, ru->proc, PB_APPS_MAX);
+
+                const char* r_ports = json_str(r, "TargetPorts", NULL);
+                if (!r_ports) r_ports = json_str(r, "targetPorts", "*");
+                u2w(r_ports, ru->ports, 128);
                 {
                     // the file keeps IPs and domains in two keys; the GUI shows them as one list
                     wchar_t* wi = (wchar_t*)malloc(PB_HOSTS_MAX * sizeof(wchar_t));
@@ -543,12 +555,209 @@ BOOL PB_ProfileExport(const wchar_t* name, const wchar_t* destPath)
     return CopyFileW(pp, destPath, FALSE);
 }
 
+
+// ---- Proxifier .ppx XML Parser ----
+static const char* ppx_find_str(const char* p, const char* end, const char* str)
+{
+    size_t len = strlen(str);
+    while (p + len <= end) {
+        if (memcmp(p, str, len) == 0) return p;
+        p++;
+    }
+    return NULL;
+}
+
+static const char* ppx_find_tag(const char* start, const char* end, const char* tag,
+                                const char** attr_start, const char** attr_end,
+                                const char** inner_start, const char** inner_end)
+{
+    char open_tag[64];
+    snprintf(open_tag, sizeof(open_tag), "<%s", tag);
+    const char* cur = start;
+    while (cur < end) {
+        const char* p = ppx_find_str(cur, end, open_tag);
+        if (!p) return NULL;
+        const char* tag_body = p + strlen(open_tag);
+        if (tag_body < end && (*tag_body == ' ' || *tag_body == '\t' || *tag_body == '\r' || *tag_body == '\n' || *tag_body == '>' || *tag_body == '/')) {
+            const char* close_bracket = ppx_find_str(tag_body, end, ">");
+            if (!close_bracket) return NULL;
+            *attr_start = tag_body;
+            *attr_end = close_bracket;
+            if (close_bracket > tag_body && *(close_bracket - 1) == '/') {
+                *attr_end = close_bracket - 1;
+                *inner_start = close_bracket;
+                *inner_end = close_bracket;
+                return close_bracket + 1;
+            }
+            *inner_start = close_bracket + 1;
+            char close_tag[64];
+            snprintf(close_tag, sizeof(close_tag), "</%s>", tag);
+            const char* end_tag = ppx_find_str(*inner_start, end, close_tag);
+            if (!end_tag) {
+                *inner_end = end;
+                return end;
+            }
+            *inner_end = end_tag;
+            return end_tag + strlen(close_tag);
+        }
+        cur = p + 1;
+    }
+    return NULL;
+}
+
+static BOOL ppx_get_attr(const char* attr_start, const char* attr_end, const char* attr, char* out, size_t out_sz)
+{
+    if (!attr_start || !attr_end || attr_start >= attr_end) return FALSE;
+    char key[64];
+    snprintf(key, sizeof(key), "%s=\"", attr);
+    const char* p = ppx_find_str(attr_start, attr_end, key);
+    if (!p) {
+        snprintf(key, sizeof(key), "%s='", attr);
+        p = ppx_find_str(attr_start, attr_end, key);
+        if (!p) return FALSE;
+    }
+    p += strlen(key);
+    char quote = *(p - 1);
+    const char* q = p;
+    while (q < attr_end && *q != quote) q++;
+    size_t len = (size_t)(q - p);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, p, len);
+    out[len] = '\0';
+    return TRUE;
+}
+
+static BOOL ppx_get_child_text(const char* start, const char* end, const char* tag, char* out, size_t out_sz)
+{
+    out[0] = '\0';
+    const char *as, *ae, *is, *ie;
+    if (!ppx_find_tag(start, end, tag, &as, &ae, &is, &ie)) return FALSE;
+    while (is < ie && ((unsigned char)*is <= ' ')) is++;
+    while (ie > is && ((unsigned char)*(ie - 1) <= ' ')) ie--;
+    size_t len = (size_t)(ie - is);
+    if (len >= out_sz) len = out_sz - 1;
+    memcpy(out, is, len);
+    out[len] = '\0';
+    return TRUE;
+}
+
+static BOOL PB_ProfileFromPPX(const char* xml, PBProfile* p, const wchar_t* name)
+{
+    if (!xml || !p) return FALSE;
+    PB_ProfileDefaults(p, name ? name : L"proxy-rules");
+    p->cfgCount = 0;
+    p->ruleCount = 0;
+    p->filterCount = 0;
+
+    const char* end = xml + strlen(xml);
+    const char *as, *ae, *is, *ie;
+
+    // Parse ProxyList
+    if (ppx_find_tag(xml, end, "ProxyList", &as, &ae, &is, &ie)) {
+        const char* cur = is;
+        const char *pas, *pae, *pis, *pie;
+        while (cur < ie && (cur = ppx_find_tag(cur, ie, "Proxy", &pas, &pae, &pis, &pie)) && p->cfgCount < PB_MAX_CFG) {
+            char id_str[32] = "", type_str[32] = "", host_str[128] = "", port_str[32] = "";
+            char user_str[128] = "", pass_str[128] = "", label_str[128] = "";
+            ppx_get_attr(pas, pae, "id", id_str, sizeof(id_str));
+            ppx_get_attr(pas, pae, "type", type_str, sizeof(type_str));
+            ppx_get_child_text(pis, pie, "Address", host_str, sizeof(host_str));
+            ppx_get_child_text(pis, pie, "Port", port_str, sizeof(port_str));
+            ppx_get_child_text(pis, pie, "Label", label_str, sizeof(label_str));
+
+            const char *uas, *uae, *uis, *uie;
+            if (ppx_find_tag(pis, pie, "Authentication", &uas, &uae, &uis, &uie)) {
+                ppx_get_child_text(uis, uie, "Username", user_str, sizeof(user_str));
+                ppx_get_child_text(uis, uie, "Password", pass_str, sizeof(pass_str));
+            }
+
+            PBConfig* c = &p->cfg[p->cfgCount++];
+            c->storedId = (UINT32)atoi(id_str);
+            if (c->storedId >= p->nextCfgId) p->nextCfgId = c->storedId + 1;
+            c->sendDomain = 1;
+
+            if (_stricmp(type_str, "HTTPS") == 0 || _stricmp(type_str, "HTTP") == 0)
+                wcscpy_s(c->type, 16, L"HTTP");
+            else
+                wcscpy_s(c->type, 16, L"SOCKS5");
+
+            u2w(host_str, c->host, 128);
+            u2w(port_str, c->port, 16);
+            u2w(user_str, c->user, 128);
+            u2w(pass_str, c->pass, 128);
+
+            if (label_str[0]) u2w(label_str, c->name, 128);
+            else _snwprintf_s(c->name, 128, _TRUNCATE, L"Proxy %u", c->storedId);
+        }
+    }
+
+    // Parse RuleList
+    if (ppx_find_tag(xml, end, "RuleList", &as, &ae, &is, &ie)) {
+        const char* cur = is;
+        const char *ras, *rae, *ris, *rie;
+        while (cur < ie && (cur = ppx_find_tag(cur, ie, "Rule", &ras, &rae, &ris, &rie)) && p->ruleCount < PB_MAX_RULE) {
+            char enabled_str[16] = "true", name_str[128] = "", apps_str[PB_APPS_MAX] = "";
+            char targets_str[PB_HOSTS_MAX] = "", ports_str[128] = "";
+            char act_type[32] = "", act_val[32] = "";
+
+            ppx_get_attr(ras, rae, "enabled", enabled_str, sizeof(enabled_str));
+            ppx_get_child_text(ris, rie, "Name", name_str, sizeof(name_str));
+            ppx_get_child_text(ris, rie, "Applications", apps_str, sizeof(apps_str));
+            ppx_get_child_text(ris, rie, "Targets", targets_str, sizeof(targets_str));
+            ppx_get_child_text(ris, rie, "Ports", ports_str, sizeof(ports_str));
+
+            const char *aas, *aae, *ais, *aie;
+            if (ppx_find_tag(ris, rie, "Action", &aas, &aae, &ais, &aie)) {
+                ppx_get_attr(aas, aae, "type", act_type, sizeof(act_type));
+                while (ais < aie && ((unsigned char)*ais <= ' ')) ais++;
+                while (aie > ais && ((unsigned char)*(aie - 1) <= ' ')) aie--;
+                size_t l = (size_t)(aie - ais);
+                if (l >= sizeof(act_val)) l = sizeof(act_val) - 1;
+                memcpy(act_val, ais, l);
+                act_val[l] = '\0';
+            }
+
+            PBRule* r = &p->rule[p->ruleCount++];
+            r->enabled = (_stricmp(enabled_str, "false") != 0 && _stricmp(enabled_str, "0") != 0);
+            u2w(name_str, r->name, 128);
+
+            char clean_apps[PB_APPS_MAX];
+            size_t cj = 0;
+            for (size_t ci = 0; apps_str[ci] && cj + 1 < sizeof(clean_apps); ci++) {
+                if (apps_str[ci] != '"' && apps_str[ci] != '\'') clean_apps[cj++] = apps_str[ci];
+            }
+            clean_apps[cj] = '\0';
+            u2w(clean_apps, r->proc, PB_APPS_MAX);
+
+            u2w(targets_str[0] ? targets_str : "*", r->hosts, PB_HOSTS_MAX);
+            u2w(ports_str[0] ? ports_str : "*", r->ports, 128);
+            wcscpy_s(r->proto, 8, L"BOTH");
+
+            if (_stricmp(act_type, "Proxy") == 0) {
+                wcscpy_s(r->action, 16, L"PROXY");
+                r->cfgStoredId = (UINT32)atoi(act_val);
+            } else if (_stricmp(act_type, "Block") == 0) {
+                wcscpy_s(r->action, 16, L"BLOCK");
+                r->cfgStoredId = 0;
+            } else {
+                wcscpy_s(r->action, 16, L"DIRECT");
+                r->cfgStoredId = 0;
+            }
+        }
+    }
+
+    return (p->cfgCount > 0 || p->ruleCount > 0);
+}
+
 BOOL PB_ProfileImport(const wchar_t* srcPath, wchar_t* assignedName, int cch)
 {
     const wchar_t* fn = wcsrchr(srcPath, L'\\'); fn = fn ? fn + 1 : srcPath;
     wchar_t base[PB_NAME_MAX]; lstrcpynW(base, fn, PB_NAME_MAX);
     size_t l = wcslen(base);
     if (l > 10 && _wcsicmp(base + l - 10, L".pbprofile") == 0) base[l - 10] = 0;
+    if (l > 5 && _wcsicmp(base + l - 5, L".json") == 0) base[l - 5] = 0;
+    if (l > 4 && _wcsicmp(base + l - 4, L".ppx") == 0) base[l - 4] = 0;
+    if (l > 4 && _wcsicmp(base + l - 4, L".xml") == 0) base[l - 4] = 0;
     if (!base[0]) lstrcpynW(base, L"Imported", PB_NAME_MAX);
     for (wchar_t* q = base; *q; q++) if (wcschr(L"<>:\"/\\|?*", *q)) *q = L'_';
 
@@ -560,6 +769,25 @@ BOOL PB_ProfileImport(const wchar_t* srcPath, wchar_t* assignedName, int cch)
         _snwprintf_s(name, PB_NAME_MAX, _TRUNCATE, L"%s (%d)", base, i);
     }
     ensure_dirs();
+
+    DWORD fsz = 0;
+    char* srcText = read_file(srcPath, &fsz);
+    if (srcText)
+    {
+        if (strstr(srcText, "<ProxifierProfile") || strstr(srcText, "<RuleList>") || strstr(srcText, "<Rule") || (l > 4 && _wcsicmp(fn + wcslen(fn) - 4, L".ppx") == 0) || (l > 4 && _wcsicmp(fn + wcslen(fn) - 4, L".xml") == 0))
+        {
+            PBProfile p;
+            if (PB_ProfileFromPPX(srcText, &p, name))
+            {
+                free(srcText);
+                if (!PB_ProfileSave(name, &p)) return FALSE;
+                lstrcpynW(assignedName, name, cch);
+                return TRUE;
+            }
+        }
+        free(srcText);
+    }
+
     wchar_t dpp[MAX_PATH]; profile_path(name, dpp, MAX_PATH);
     if (!CopyFileW(srcPath, dpp, FALSE)) return FALSE;
     lstrcpynW(assignedName, name, cch);
