@@ -1637,7 +1637,7 @@ dependencies = [
 
 [[package]]
 name = "pb-capture"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "bytes",
  "libc",
@@ -1653,7 +1653,7 @@ dependencies = [
 
 [[package]]
 name = "pb-cli"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "clap",
  "pb-capture",
@@ -1667,7 +1667,7 @@ dependencies = [
 
 [[package]]
 name = "pb-core"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "ipnet",
  "parking_lot",
@@ -1680,7 +1680,7 @@ dependencies = [
 
 [[package]]
 name = "pb-gui"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "eframe",
  "parking_lot",
@@ -1694,7 +1694,7 @@ dependencies = [
 
 [[package]]
 name = "pb-proxy"
-version = "5.0.0"
+version = "5.1.0"
 dependencies = [
  "base64",
  "bytes",

@@ -53,8 +53,24 @@ type WinDivertCloseFn = unsafe extern "C" fn(*mut c_void) -> c_int;
 
 const INVALID_HANDLE: *mut c_void = (-1isize) as *mut c_void;
 
+fn load_windivert_lib() -> std::result::Result<Library, libloading::Error> {
+    let candidates = [
+        "WinDivert.dll",
+        "drivers\\windows\\x64\\WinDivert.dll",
+        "..\\..\\drivers\\windows\\x64\\WinDivert.dll",
+    ];
+    let mut last_err = None;
+    for path in candidates {
+        match unsafe { Library::new(path) } {
+            Ok(lib) => return Ok(lib),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap())
+}
+
 pub fn is_available() -> bool {
-    unsafe { Library::new("WinDivert.dll").is_ok() }
+    load_windivert_lib().is_ok()
 }
 
 fn is_proxy_endpoint(ctx: &RelayContext, ip: Ipv4Addr, port: u16) -> bool {
@@ -70,9 +86,9 @@ pub async fn run(
     opts: CaptureOptions,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let lib = Arc::new(unsafe { Library::new("WinDivert.dll") }.map_err(|e| {
+    let lib = Arc::new(load_windivert_lib().map_err(|e| {
         CaptureError::BackendUnavailable(format!(
-            "WinDivert.dll not found ({}). Download WinDivert 2.2+ and place WinDivert.dll + WinDivert64.sys next to proxybridge.exe, or run with --mode tun.",
+            "WinDivert.dll not found ({}). Place WinDivert.dll + WinDivert64.sys next to proxybridge.exe or in drivers\\windows\\x64\\, or run with --mode tun.",
             e
         ))
     })?);

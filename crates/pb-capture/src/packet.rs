@@ -170,6 +170,34 @@ pub fn rewrite_ipv4_nat(
     true
 }
 
+/// Returns `Some(qtype)` for a standard DNS query, allowing callers to block non-A/AAAA types
+/// (e.g. HTTPS=65, SVCB=64, TXT=16, SRV=33) when `block_non_a_aaaa_dns` is enabled.
+pub fn parse_dns_query_qtype(dns: &[u8]) -> Option<u16> {
+    if dns.len() < 12 {
+        return None;
+    }
+    let flags = u16::from_be_bytes([dns[2], dns[3]]);
+    if (flags & 0x8000) != 0 || u16::from_be_bytes([dns[4], dns[5]]) == 0 {
+        return None;
+    }
+    let mut pos = 12usize;
+    while pos < dns.len() {
+        let len = dns[pos] as usize;
+        pos += 1;
+        if len == 0 {
+            break;
+        }
+        if (len & 0xC0) != 0 || pos + len > dns.len() {
+            return None;
+        }
+        pos += len;
+    }
+    if pos + 4 > dns.len() {
+        return None;
+    }
+    Some(u16::from_be_bytes([dns[pos], dns[pos + 1]]))
+}
+
 /// Extracts the first queried domain name (QTYPE=A) from a raw DNS query payload.
 pub fn parse_dns_query_a(dns: &[u8]) -> Option<(String, usize)> {
     if dns.len() < 12 {

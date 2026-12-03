@@ -1,5 +1,6 @@
 use crate::packet::{
-    build_fake_ip_dns_reply, parse_dns_query_a, parse_ipv4_packet, PROTO_TCP, PROTO_UDP,
+    build_fake_ip_dns_reply, parse_dns_query_a, parse_dns_query_qtype, parse_ipv4_packet,
+    PROTO_TCP, PROTO_UDP,
 };
 use pb_core::fakeip::FakeIpPool;
 use pb_proxy::relay::RelayContext;
@@ -31,9 +32,18 @@ impl TunPacketHandler {
             return TunAction::Handled;
         };
 
-        // 1. Intercept DNS A queries on UDP port 53 -> respond immediately with Fake-IP (198.18.0.0/15)
+        // 1. Intercept DNS queries on UDP port 53
         if meta.proto == PROTO_UDP && meta.dst_port == 53 {
             let dns_payload = &pkt[meta.payload_offset..meta.total_len];
+            // Block non-A/AAAA DNS queries (e.g. HTTPS/SVCB/TXT) when configured (Proxifier 4.11+ parity)
+            if self.ctx.profile.block_non_a_aaaa_dns {
+                if let Some(qtype) = parse_dns_query_qtype(dns_payload) {
+                    if qtype != 1 /* A */ && qtype != 28 /* AAAA */ {
+                        debug!("Blocked non-A/AAAA DNS query (QTYPE={})", qtype);
+                        return TunAction::Handled;
+                    }
+                }
+            }
             if let Some((domain, _)) = parse_dns_query_a(dns_payload) {
                 let fake_ip = self.ctx.fake_ip.allocate(&domain);
                 if let Some(reply) = build_fake_ip_dns_reply(pkt, fake_ip) {

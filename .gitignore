@@ -3,6 +3,8 @@
 *.exe
 *.dll
 *.sys
+!drivers/windows/x64/*.dll
+!drivers/windows/x64/*.sys
 *.zip
 *.py
 build/**

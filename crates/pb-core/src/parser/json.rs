@@ -1,4 +1,6 @@
-use crate::config::{Profile, ProxyConfig, ProxyType, Rule, RuleAction, RuleProtocol};
+use crate::config::{
+    ChainType, Profile, ProxyChain, ProxyConfig, ProxyType, Rule, RuleAction, RuleProtocol,
+};
 use crate::parser::split_hosts_and_domains;
 use crate::Result;
 use serde_json::Value;
@@ -22,6 +24,21 @@ pub fn parse_json(input: &str) -> Result<Profile> {
         if let Some(v) = get_ci(obj, "DnsViaProxy").and_then(|v| v.as_bool()) {
             profile.dns_via_proxy = v;
         }
+        if let Some(v) = get_ci(obj, "LeakPrevention")
+            .or_else(|| get_ci(obj, "LeakPreventionMode"))
+            .and_then(|v| v.as_bool())
+        {
+            profile.leak_prevention = v;
+        }
+        if let Some(v) = get_ci(obj, "BlockNonAAAADns")
+            .or_else(|| get_ci(obj, "BlockNonATypes"))
+            .and_then(|v| v.as_bool())
+        {
+            profile.block_non_a_aaaa_dns = v;
+        }
+        if let Some(s) = get_ci(obj, "UpdateUrl").and_then(|v| v.as_str()) {
+            profile.update_url = s.trim().to_string();
+        }
         if let Some(v) = get_ci(obj, "TrafficLogging")
             .or_else(|| get_ci(obj, "LogEveryConnection"))
             .and_then(|v| v.as_bool())
@@ -36,6 +53,17 @@ pub fn parse_json(input: &str) -> Result<Profile> {
             for (idx, p) in proxies.iter().enumerate() {
                 if let Some(cfg) = parse_proxy_value(p, (idx + 1) as u32) {
                     profile.proxies.push(cfg);
+                }
+            }
+        }
+
+        if let Some(chains) = get_ci(obj, "ProxyChains")
+            .or_else(|| get_ci(obj, "Chains"))
+            .and_then(|v| v.as_array())
+        {
+            for (idx, c) in chains.iter().enumerate() {
+                if let Some(chain) = parse_chain_value(c, (1000 + idx + 1) as u32) {
+                    profile.chains.push(chain);
                 }
             }
         }
@@ -95,6 +123,7 @@ fn parse_proxy_value(v: &Value, fallback_id: u32) -> Option<ProxyConfig> {
         .as_str()
     {
         "HTTP" | "HTTPS" => ProxyType::Http,
+        "SOCKS4" | "SOCKS4A" => ProxyType::Socks4,
         _ => ProxyType::Socks5,
     };
 
@@ -109,6 +138,41 @@ fn parse_proxy_value(v: &Value, fallback_id: u32) -> Option<ProxyConfig> {
         send_domain_to_proxy: get_ci(m, "SendDomainToProxy")
             .and_then(|v| v.as_bool())
             .unwrap_or(true),
+        custom_user_agent: str_ci(m, &["CustomUserAgent", "UserAgent"], ""),
+    })
+}
+
+fn parse_chain_value(v: &Value, fallback_id: u32) -> Option<ProxyChain> {
+    let m = v.as_object()?;
+    let id = get_ci(m, "Id")
+        .and_then(|v| v.as_u64())
+        .map(|n| n as u32)
+        .unwrap_or(fallback_id);
+    let chain_type = match str_ci(m, &["ChainType", "Type"], "simple")
+        .to_lowercase()
+        .as_str()
+    {
+        "redundancy" | "failover" => ChainType::Redundancy,
+        "load_balancing" | "loadbalancing" => ChainType::LoadBalancing,
+        _ => ChainType::Simple,
+    };
+    let proxy_ids: Vec<u32> = get_ci(m, "ProxyIds")
+        .or_else(|| get_ci(m, "Proxies"))
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|n| n as u32))
+                .collect()
+        })
+        .unwrap_or_default();
+    if proxy_ids.is_empty() {
+        return None;
+    }
+    Some(ProxyChain {
+        id,
+        name: str_ci(m, &["Name"], &format!("Chain-{}", id)),
+        chain_type,
+        proxy_ids,
     })
 }
 

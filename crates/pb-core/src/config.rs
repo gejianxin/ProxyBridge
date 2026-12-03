@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 #[serde(rename_all = "UPPERCASE")]
 pub enum ProxyType {
     Socks5,
+    Socks4,
     Http,
 }
 
@@ -28,10 +29,39 @@ pub struct ProxyConfig {
     pub password: String,
     #[serde(default = "default_true")]
     pub send_domain_to_proxy: bool,
+    /// Optional custom User-Agent header for HTTP/HTTPS CONNECT proxies (Proxifier v4 parity)
+    #[serde(default)]
+    pub custom_user_agent: String,
 }
 
 fn default_true() -> bool {
     true
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChainType {
+    /// Multi-hop tunnel: Proxy 1 -> Proxy 2 -> ... -> Target
+    Simple,
+    /// Failover: try Proxy 1; if unreachable/failed, fall back to Proxy 2, etc.
+    Redundancy,
+    /// Round-robin across healthy proxies with automatic failover
+    LoadBalancing,
+}
+
+impl Default for ChainType {
+    fn default() -> Self {
+        Self::Simple
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyChain {
+    pub id: u32,
+    pub name: String,
+    #[serde(default)]
+    pub chain_type: ChainType,
+    pub proxy_ids: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -80,6 +110,7 @@ pub struct Rule {
     pub protocol: RuleProtocol,
     #[serde(default)]
     pub action: RuleAction,
+    /// References either a `ProxyConfig.id` or a `ProxyChain.id` (0 = default proxy)
     #[serde(default)]
     pub proxy_config_id: u32,
     #[serde(default)]
@@ -109,16 +140,35 @@ impl Default for CaptureMode {
     }
 }
 
+/// Resolution result for a rule's `proxy_config_id` (either a single proxy or a chain).
+#[derive(Debug, Clone)]
+pub enum ProxyTarget<'a> {
+    Single(&'a ProxyConfig),
+    Chain(&'a ProxyChain),
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Profile {
     #[serde(default)]
     pub proxies: Vec<ProxyConfig>,
+    #[serde(default)]
+    pub chains: Vec<ProxyChain>,
     #[serde(default)]
     pub rules: Vec<Rule>,
     #[serde(default)]
     pub default_proxy_id: u32,
     #[serde(default = "default_true")]
     pub dns_via_proxy: bool,
+    /// DNS & IP Leak Prevention Mode (Proxifier 4.11+ parity):
+    /// strictly drops connections if proxy is unavailable instead of falling back to Direct.
+    #[serde(default)]
+    pub leak_prevention: bool,
+    /// Block non-A/AAAA DNS queries (HTTPS/SVCB/TXT/SRV) to prevent DNS metadata leaks.
+    #[serde(default)]
+    pub block_non_a_aaaa_dns: bool,
+    /// Optional remote URL for one-click Profile Auto-Update (Proxifier 4.14+ parity).
+    #[serde(default)]
+    pub update_url: String,
     #[serde(default = "default_true")]
     pub traffic_logging: bool,
     #[serde(default)]
@@ -129,9 +179,13 @@ impl Default for Profile {
     fn default() -> Self {
         Self {
             proxies: Vec::new(),
+            chains: Vec::new(),
             rules: Vec::new(),
             default_proxy_id: 0,
             dns_via_proxy: true,
+            leak_prevention: false,
+            block_non_a_aaaa_dns: false,
+            update_url: String::new(),
             traffic_logging: true,
             capture_mode: CaptureMode::Auto,
         }
@@ -151,5 +205,26 @@ impl Profile {
             }
         }
         self.proxies.first()
+    }
+
+    /// Resolves `id` to either a `ProxyChain` or a single `ProxyConfig`.
+    pub fn resolve_proxy_target(&self, id: u32) -> Option<ProxyTarget<'_>> {
+        if id != 0 {
+            if let Some(c) = self.chains.iter().find(|c| c.id == id) {
+                return Some(ProxyTarget::Chain(c));
+            }
+            if let Some(p) = self.proxies.iter().find(|p| p.id == id) {
+                return Some(ProxyTarget::Single(p));
+            }
+        }
+        if self.default_proxy_id != 0 {
+            if let Some(c) = self.chains.iter().find(|c| c.id == self.default_proxy_id) {
+                return Some(ProxyTarget::Chain(c));
+            }
+            if let Some(p) = self.proxies.iter().find(|p| p.id == self.default_proxy_id) {
+                return Some(ProxyTarget::Single(p));
+            }
+        }
+        self.proxies.first().map(ProxyTarget::Single)
     }
 }

@@ -1,10 +1,12 @@
 pub mod http;
 pub mod relay;
+pub mod socks4;
 pub mod socks5;
 pub mod udp_relay;
 
-use pb_core::config::{ProxyConfig, ProxyType};
+use pb_core::config::{ChainType, Profile, ProxyChain, ProxyConfig, ProxyType};
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::net::TcpStream;
@@ -17,8 +19,14 @@ pub enum ProxyError {
     #[error("SOCKS5 handshake failed: {0}")]
     Socks5(String),
 
+    #[error("SOCKS4 handshake failed: {0}")]
+    Socks4(String),
+
     #[error("HTTP CONNECT failed: {0}")]
     Http(String),
+
+    #[error("proxy chain failed: {0}")]
+    Chain(String),
 
     #[error("proxy connection timed out")]
     Timeout,
@@ -52,7 +60,15 @@ impl TargetAddr {
     }
 }
 
-/// Connects to `target` through the configured SOCKS5 or HTTP proxy.
+async fn handshake_hop(stream: &mut TcpStream, proxy: &ProxyConfig, target: &TargetAddr) -> Result<()> {
+    match proxy.proxy_type {
+        ProxyType::Socks5 => socks5::handshake(stream, proxy, target).await,
+        ProxyType::Socks4 => socks4::handshake(stream, proxy, target).await,
+        ProxyType::Http => http::handshake(stream, proxy, target).await,
+    }
+}
+
+/// Connects to `target` through a single SOCKS5, SOCKS4/4a, or HTTP proxy.
 pub async fn connect_via_proxy(
     proxy: &ProxyConfig,
     target: &TargetAddr,
@@ -61,11 +77,82 @@ pub async fn connect_via_proxy(
     tokio::time::timeout(timeout, async {
         match proxy.proxy_type {
             ProxyType::Socks5 => socks5::connect(proxy, target).await,
+            ProxyType::Socks4 => socks4::connect(proxy, target).await,
             ProxyType::Http => http::connect(proxy, target).await,
         }
     })
     .await
     .map_err(|_| ProxyError::Timeout)?
+}
+
+static LB_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+/// Connects to `target` through a `ProxyChain`:
+/// - `Simple`: multi-hop tunnel `P1 -> P2 -> ... -> target`
+/// - `Redundancy`: failover (tries `P1`, then `P2`, etc.)
+/// - `LoadBalancing`: round-robin start index with automatic failover
+pub async fn connect_via_chain(
+    profile: &Profile,
+    chain: &ProxyChain,
+    target: &TargetAddr,
+    timeout: Duration,
+) -> Result<TcpStream> {
+    let hops: Vec<&ProxyConfig> = chain
+        .proxy_ids
+        .iter()
+        .filter_map(|&id| profile.proxies.iter().find(|p| p.id == id))
+        .collect();
+    if hops.is_empty() {
+        return Err(ProxyError::Chain(format!(
+            "chain '{}' has no valid proxy servers",
+            chain.name
+        )));
+    }
+
+    match chain.chain_type {
+        ChainType::Simple => {
+            tokio::time::timeout(timeout, async {
+                let first = hops[0];
+                let mut stream = TcpStream::connect((first.host.as_str(), first.port)).await?;
+                let _ = stream.set_nodelay(true);
+
+                for i in 0..hops.len() {
+                    let hop_target = if i + 1 < hops.len() {
+                        let next = hops[i + 1];
+                        TargetAddr::Domain(next.host.clone(), next.port)
+                    } else {
+                        target.clone()
+                    };
+                    handshake_hop(&mut stream, hops[i], &hop_target).await?;
+                }
+                Ok(stream)
+            })
+            .await
+            .map_err(|_| ProxyError::Timeout)?
+        }
+        ChainType::Redundancy => {
+            let mut last_err = ProxyError::Chain("all redundancy proxies failed".into());
+            for proxy in hops {
+                match connect_via_proxy(proxy, target, timeout).await {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+        ChainType::LoadBalancing => {
+            let start = LB_COUNTER.fetch_add(1, Ordering::Relaxed) % hops.len();
+            let mut last_err = ProxyError::Chain("all load-balanced proxies failed".into());
+            for offset in 0..hops.len() {
+                let proxy = hops[(start + offset) % hops.len()];
+                match connect_via_proxy(proxy, target, timeout).await {
+                    Ok(s) => return Ok(s),
+                    Err(e) => last_err = e,
+                }
+            }
+            Err(last_err)
+        }
+    }
 }
 
 #[derive(Debug, Clone)]

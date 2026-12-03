@@ -2,14 +2,14 @@ use crate::{ProxyError, Result, TargetAddr};
 use base64::Engine;
 use pb_core::config::ProxyConfig;
 use std::net::SocketAddr;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
-/// Opens an HTTP CONNECT tunnel to `target` through `proxy`.
-pub async fn connect(proxy: &ProxyConfig, target: &TargetAddr) -> Result<TcpStream> {
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
-    let _ = stream.set_nodelay(true);
-
+/// Performs an HTTP CONNECT handshake over an existing stream (supports proxy chaining & custom User-Agent).
+pub async fn handshake<S>(stream: &mut S, proxy: &ProxyConfig, target: &TargetAddr) -> Result<()>
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
     let authority = match target {
         TargetAddr::Ip(SocketAddr::V4(v4)) => format!("{}:{}", v4.ip(), v4.port()),
         TargetAddr::Ip(SocketAddr::V6(v6)) => format!("[{}]:{}", v6.ip(), v6.port()),
@@ -21,6 +21,10 @@ pub async fn connect(proxy: &ProxyConfig, target: &TargetAddr) -> Result<TcpStre
         authority, authority
     );
 
+    if !proxy.custom_user_agent.is_empty() {
+        req.push_str(&format!("User-Agent: {}\r\n", proxy.custom_user_agent));
+    }
+
     if !proxy.username.is_empty() {
         let cred = format!("{}:{}", proxy.username, proxy.password);
         let b64 = base64::engine::general_purpose::STANDARD.encode(cred.as_bytes());
@@ -30,7 +34,6 @@ pub async fn connect(proxy: &ProxyConfig, target: &TargetAddr) -> Result<TcpStre
 
     stream.write_all(req.as_bytes()).await?;
 
-    // Read response headers until \r\n\r\n
     let mut buf = Vec::with_capacity(512);
     let mut byte = [0u8; 1];
     while buf.len() < 8192 {
@@ -56,5 +59,13 @@ pub async fn connect(proxy: &ProxyConfig, target: &TargetAddr) -> Result<TcpStre
     if !ok {
         return Err(ProxyError::Http(format!("CONNECT rejected: {}", status_line)));
     }
+    Ok(())
+}
+
+/// Opens an HTTP CONNECT tunnel to `target` through `proxy`.
+pub async fn connect(proxy: &ProxyConfig, target: &TargetAddr) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
+    let _ = stream.set_nodelay(true);
+    handshake(&mut stream, proxy, target).await?;
     Ok(stream)
 }

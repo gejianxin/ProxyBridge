@@ -18,8 +18,24 @@ type WintunReleaseReceivePacketFn = unsafe extern "system" fn(*mut c_void, *cons
 type WintunAllocateSendPacketFn = unsafe extern "system" fn(*mut c_void, u32) -> *mut u8;
 type WintunSendPacketFn = unsafe extern "system" fn(*mut c_void, *const u8);
 
+fn load_wintun_lib() -> std::result::Result<Library, libloading::Error> {
+    let candidates = [
+        "wintun.dll",
+        "drivers\\windows\\x64\\wintun.dll",
+        "..\\..\\drivers\\windows\\x64\\wintun.dll",
+    ];
+    let mut last_err = None;
+    for path in candidates {
+        match unsafe { Library::new(path) } {
+            Ok(lib) => return Ok(lib),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap())
+}
+
 pub fn is_available() -> bool {
-    unsafe { Library::new("wintun.dll").is_ok() }
+    load_wintun_lib().is_ok()
 }
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -31,9 +47,9 @@ pub async fn run(
     opts: CaptureOptions,
     mut shutdown: watch::Receiver<bool>,
 ) -> Result<()> {
-    let lib = Arc::new(unsafe { Library::new("wintun.dll") }.map_err(|e| {
+    let lib = Arc::new(load_wintun_lib().map_err(|e| {
         CaptureError::BackendUnavailable(format!(
-            "wintun.dll not found ({}). Download Wintun 0.14+ from https://www.wintun.net/ and place wintun.dll next to proxybridge.exe.",
+            "wintun.dll not found ({}). Place wintun.dll next to proxybridge.exe or in drivers\\windows\\x64\\.",
             e
         ))
     })?);

@@ -1,5 +1,5 @@
-use crate::{connect_via_proxy, Result, TargetAddr};
-use pb_core::config::{Profile, RuleAction};
+use crate::{connect_via_chain, connect_via_proxy, Result, TargetAddr};
+use pb_core::config::{Profile, ProxyTarget, RuleAction};
 use pb_core::dns::MultiDomainDnsCache;
 use pb_core::fakeip::FakeIpPool;
 use pb_core::matcher::RuleEngine;
@@ -21,6 +21,8 @@ pub struct RelayContext {
     pub connect_timeout: Duration,
     pub active_flows: AtomicU64,
     pub total_flows: AtomicU64,
+    pub bytes_up: AtomicU64,
+    pub bytes_down: AtomicU64,
 }
 
 impl RelayContext {
@@ -34,6 +36,8 @@ impl RelayContext {
             connect_timeout: Duration::from_secs(10),
             active_flows: AtomicU64::new(0),
             total_flows: AtomicU64::new(0),
+            bytes_up: AtomicU64::new(0),
+            bytes_down: AtomicU64::new(0),
         })
     }
 
@@ -73,7 +77,8 @@ impl RelayContext {
         (decision, preferred_domain)
     }
 
-    /// Relays an accepted client TCP stream to `orig_dest` using SNI/Host sniffing + rule engine.
+    /// Relays an accepted client TCP stream to `orig_dest` using SNI/Host sniffing,
+    /// Proxy Chains, and optional Leak Prevention Mode.
     pub async fn handle_tcp_stream(
         self: Arc<Self>,
         mut client: TcpStream,
@@ -97,7 +102,6 @@ impl RelayContext {
         orig_dest: SocketAddr,
         process_name: Option<&str>,
     ) -> Result<()> {
-        // Peek first bytes briefly for TLS SNI / HTTP Host sniffing
         let mut initial_buf = vec![0u8; 2048];
         let initial_len = match tokio::time::timeout(
             Duration::from_millis(120),
@@ -107,7 +111,7 @@ impl RelayContext {
         {
             Ok(Ok(n)) => n,
             Ok(Err(e)) => return Err(e.into()),
-            Err(_) => 0, // server-speaks-first protocol (e.g. SSH, SMTP)
+            Err(_) => 0,
         };
         initial_buf.truncate(initial_len);
         let sniffed = if initial_len > 0 {
@@ -149,8 +153,8 @@ impl RelayContext {
                 }
                 TcpStream::connect(orig_dest).await?
             }
-            RuleAction::Proxy => {
-                if let Some(proxy) = self.profile.find_proxy(decision.proxy_config_id) {
+            RuleAction::Proxy => match self.profile.resolve_proxy_target(decision.proxy_config_id) {
+                Some(ProxyTarget::Single(proxy)) => {
                     let target = TargetAddr::from_ip_or_domain(
                         orig_dest.ip(),
                         orig_dest.port(),
@@ -168,19 +172,57 @@ impl RelayContext {
                         );
                     }
                     connect_via_proxy(proxy, &target, self.connect_timeout).await?
-                } else {
-                    warn!("Rule '{}' matched PROXY but no proxy config found; falling back to DIRECT", decision.rule_name);
+                }
+                Some(ProxyTarget::Chain(chain)) => {
+                    let target = TargetAddr::from_ip_or_domain(
+                        orig_dest.ip(),
+                        orig_dest.port(),
+                        domain.as_deref(),
+                        true,
+                    );
+                    if self.profile.traffic_logging {
+                        info!(
+                            proc = process_name.unwrap_or("-"),
+                            dest = %orig_dest,
+                            domain = domain.as_deref().unwrap_or("-"),
+                            chain = %chain.name,
+                            chain_type = ?chain.chain_type,
+                            rule = %decision.rule_name,
+                            "CHAIN TCP"
+                        );
+                    }
+                    connect_via_chain(&self.profile, chain, &target, self.connect_timeout).await?
+                }
+                None => {
+                    if self.profile.leak_prevention {
+                        warn!(
+                            "LeakPreventionMode blocked {}:{} (rule '{}' has no valid proxy)",
+                            orig_dest.ip(),
+                            orig_dest.port(),
+                            decision.rule_name
+                        );
+                        return Ok(());
+                    }
+                    warn!(
+                        "Rule '{}' matched PROXY but no proxy config found; falling back to DIRECT",
+                        decision.rule_name
+                    );
                     TcpStream::connect(orig_dest).await?
                 }
-            }
+            },
         };
 
         let _ = upstream.set_nodelay(true);
         if !initial_buf.is_empty() {
             upstream.write_all(&initial_buf).await?;
+            self.bytes_up
+                .fetch_add(initial_buf.len() as u64, Ordering::Relaxed);
         }
 
-        let _ = tokio::io::copy_bidirectional(client, &mut upstream).await;
+        if let Ok((up, down)) = tokio::io::copy_bidirectional(client, &mut upstream).await {
+            self.bytes_up.fetch_add(up, Ordering::Relaxed);
+            self.bytes_down.fetch_add(down, Ordering::Relaxed);
+        }
         Ok(())
     }
 }

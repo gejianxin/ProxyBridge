@@ -6,6 +6,7 @@ on:
     tags: [ 'v*' ]
   pull_request:
     branches: [ master, main ]
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
@@ -45,14 +46,67 @@ jobs:
         run: cargo test --workspace
       - name: Build release binaries (CLI + GUI)
         run: cargo build --release --target ${{ matrix.target }} -p pb-cli -p pb-gui
-      - name: Stage release bundle with proxy-rules.ppx
+      - name: Verify Windows drivers (Wintun + WinDivert)
+        if: matrix.os == 'windows-latest'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path drivers/windows/x64 | Out-Null
+          if (-not (Test-Path drivers/windows/x64/wintun.dll)) {
+            Invoke-WebRequest -Uri "https://www.wintun.net/builds/wintun-0.14.1.zip" -OutFile wintun.zip -UseBasicParsing
+            Expand-Archive -Force -Path wintun.zip -DestinationPath wintun_tmp
+            Copy-Item -Force wintun_tmp/wintun/bin/amd64/wintun.dll drivers/windows/x64/wintun.dll
+          }
+          if (-not (Test-Path drivers/windows/x64/WinDivert.dll)) {
+            Invoke-WebRequest -Uri "https://github.com/basil00/WinDivert/releases/download/v2.2.2/WinDivert-2.2.2-A.zip" -OutFile windivert.zip -UseBasicParsing
+            Expand-Archive -Force -Path windivert.zip -DestinationPath wd_tmp
+            $wd = Get-ChildItem -Path wd_tmp -Directory | Select-Object -First 1
+            Copy-Item -Force "$($wd.FullName)/x64/WinDivert.dll" drivers/windows/x64/WinDivert.dll
+            Copy-Item -Force "$($wd.FullName)/x64/WinDivert64.sys" drivers/windows/x64/WinDivert64.sys
+          }
+      - name: Stage release bundle with proxy-rules.ppx and drivers
         shell: bash
         run: |
           mkdir -p dist/${{ matrix.artifact }}
           cp target/${{ matrix.target }}/release/${{ matrix.bin }} dist/${{ matrix.artifact }}/
           cp target/${{ matrix.target }}/release/${{ matrix.gui_bin }} dist/${{ matrix.artifact }}/
           cp proxy-rules.ppx proxy-rules-classified.md dist/${{ matrix.artifact }}/
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            cp drivers/windows/x64/wintun.dll dist/${{ matrix.artifact }}/
+            cp drivers/windows/x64/WinDivert.dll dist/${{ matrix.artifact }}/
+            cp drivers/windows/x64/WinDivert64.sys dist/${{ matrix.artifact }}/
+          fi
+      - name: Archive release bundle
+        shell: bash
+        run: |
+          mkdir -p archives
+          if [ "${{ matrix.os }}" = "windows-latest" ]; then
+            (cd dist && 7z a ../archives/${{ matrix.artifact }}.zip ${{ matrix.artifact }})
+          else
+            tar -czf archives/${{ matrix.artifact }}.tar.gz -C dist ${{ matrix.artifact }}
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}
+          path: archives/*
+
+  release:
+    needs: test-and-build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "ProxyBridge ${{ github.ref_name }}"
+          generate_release_notes: true
+          files: |
+            artifacts/*/*.zip
+            artifacts/*/*.tar.gz
+            proxy-rules.ppx
+            proxy-rules-classified.md

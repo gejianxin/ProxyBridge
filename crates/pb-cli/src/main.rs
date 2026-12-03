@@ -96,6 +96,13 @@ enum Commands {
         #[arg(short, long)]
         output: PathBuf,
     },
+    /// Download, validate, and save a remote profile (.ppx / .json) from URL (Profile Auto-Update)
+    UpdateProfile {
+        #[arg(short, long)]
+        url: String,
+        #[arg(short, long, default_value = "proxy-rules.ppx")]
+        output: PathBuf,
+    },
 }
 
 #[tokio::main]
@@ -168,12 +175,25 @@ async fn main() -> std::process::ExitCode {
             };
             let engine = RuleEngine::compile(&prof.rules);
             println!("Profile: {}", profile.display());
+            println!(
+                "  Security:         LeakPrevention={} | BlockNonAAAADns={} | DnsViaProxy={}",
+                prof.leak_prevention, prof.block_non_a_aaaa_dns, prof.dns_via_proxy
+            );
             println!("  Proxies:          {}", prof.proxies.len());
             for p in &prof.proxies {
                 println!(
                     "    - [id={}] {:?} {}:{} (send_domain={})",
                     p.id, p.proxy_type, p.host, p.port, p.send_domain_to_proxy
                 );
+            }
+            if !prof.chains.is_empty() {
+                println!("  Proxy Chains:     {}", prof.chains.len());
+                for c in &prof.chains {
+                    println!(
+                        "    - [id={}] '{}' ({:?}) -> {:?}",
+                        c.id, c.name, c.chain_type, c.proxy_ids
+                    );
+                }
             }
             println!("  Rules:            {}", prof.rules.len());
             println!("  Compiled Domains: {}", engine.total_compiled_domains());
@@ -260,6 +280,46 @@ async fn main() -> std::process::ExitCode {
                 input.display(),
                 output.display(),
                 prof.proxies.len(),
+                prof.rules.len()
+            );
+        }
+        Commands::UpdateProfile { url, output } => {
+            info!("Fetching remote profile from '{}'", url);
+            let out = std::process::Command::new("curl")
+                .args(["-fsSL", "--max-time", "20", &url])
+                .output();
+            let raw = match out {
+                Ok(res) if res.status.success() => String::from_utf8_lossy(&res.stdout).to_string(),
+                Ok(res) => {
+                    error!(
+                        "Failed to fetch '{}': {}",
+                        url,
+                        String::from_utf8_lossy(&res.stderr).trim()
+                    );
+                    return std::process::ExitCode::FAILURE;
+                }
+                Err(e) => {
+                    error!("Failed to invoke curl: {}", e);
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            let prof = match pb_core::parser::parse_profile_str(&raw) {
+                Ok(p) => p,
+                Err(e) => {
+                    error!("Downloaded content is not a valid .ppx or .json profile: {}", e);
+                    return std::process::ExitCode::FAILURE;
+                }
+            };
+            if let Err(e) = save_profile_file(&output, &prof) {
+                error!("Failed to save '{}': {}", output.display(), e);
+                return std::process::ExitCode::FAILURE;
+            }
+            println!(
+                "Updated '{}' from '{}' ({} proxies, {} chains, {} rules)",
+                output.display(),
+                url,
+                prof.proxies.len(),
+                prof.chains.len(),
                 prof.rules.len()
             );
         }

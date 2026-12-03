@@ -1,7 +1,7 @@
 use crate::{ProxyError, Result, TargetAddr};
 use pb_core::config::ProxyConfig;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 
 const SOCKS5_VER: u8 = 0x05;
@@ -13,7 +13,10 @@ const ATYP_IPV4: u8 = 0x01;
 const ATYP_DOMAIN: u8 = 0x03;
 const ATYP_IPV6: u8 = 0x04;
 
-async fn negotiate_auth(stream: &mut TcpStream, proxy: &ProxyConfig) -> Result<()> {
+async fn negotiate_auth<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    proxy: &ProxyConfig,
+) -> Result<()> {
     let has_auth = !proxy.username.is_empty();
     if has_auth {
         stream.write_all(&[SOCKS5_VER, 2, AUTH_NONE, AUTH_USERPASS]).await?;
@@ -80,7 +83,7 @@ fn encode_target(buf: &mut Vec<u8>, target: &TargetAddr) {
     }
 }
 
-async fn read_reply(stream: &mut TcpStream) -> Result<SocketAddr> {
+async fn read_reply<S: AsyncRead + Unpin>(stream: &mut S) -> Result<SocketAddr> {
     let mut head = [0u8; 4];
     stream.read_exact(&mut head).await?;
     if head[0] != SOCKS5_VER {
@@ -115,18 +118,28 @@ async fn read_reply(stream: &mut TcpStream) -> Result<SocketAddr> {
     Ok(SocketAddr::new(ip, port))
 }
 
-/// Opens a SOCKS5 TCP CONNECT tunnel to `target`.
-pub async fn connect(proxy: &ProxyConfig, target: &TargetAddr) -> Result<TcpStream> {
-    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
-    let _ = stream.set_nodelay(true);
-    negotiate_auth(&mut stream, proxy).await?;
+/// Performs a SOCKS5 TCP CONNECT handshake over an existing stream (supports multi-hop proxy chaining).
+pub async fn handshake<S: AsyncRead + AsyncWrite + Unpin>(
+    stream: &mut S,
+    proxy: &ProxyConfig,
+    target: &TargetAddr,
+) -> Result<()> {
+    negotiate_auth(stream, proxy).await?;
 
     let mut req = Vec::with_capacity(32);
     req.extend_from_slice(&[SOCKS5_VER, CMD_CONNECT, 0x00]);
     encode_target(&mut req, target);
     stream.write_all(&req).await?;
 
-    let _bnd = read_reply(&mut stream).await?;
+    let _bnd = read_reply(stream).await?;
+    Ok(())
+}
+
+/// Opens a SOCKS5 TCP CONNECT tunnel to `target`.
+pub async fn connect(proxy: &ProxyConfig, target: &TargetAddr) -> Result<TcpStream> {
+    let mut stream = TcpStream::connect((proxy.host.as_str(), proxy.port)).await?;
+    let _ = stream.set_nodelay(true);
+    handshake(&mut stream, proxy, target).await?;
     Ok(stream)
 }
 

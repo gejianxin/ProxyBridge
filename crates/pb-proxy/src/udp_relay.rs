@@ -3,14 +3,18 @@ use crate::{Result, TargetAddr};
 use pb_core::config::{ProxyConfig, ProxyType};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::Mutex;
 use tracing::{debug, warn};
 
-/// Async SOCKS5 UDP ASSOCIATE session with non-blocking reconnect.
-/// Replaces the legacy blocking select() loop so a single proxy reconnect never stalls other flows.
+/// Default idle timeout before releasing unused UDP ASSOCIATE sockets (prevents handle leaks, Proxifier 4.15 parity).
+pub const DEFAULT_UDP_IDLE_TTL: Duration = Duration::from_secs(120);
+
+/// Async SOCKS5 UDP ASSOCIATE session with non-blocking reconnect & automatic idle handle reaping.
 pub struct Socks5UdpSession {
     proxy: ProxyConfig,
+    idle_ttl: Duration,
     state: Mutex<Option<ActiveAssoc>>,
 }
 
@@ -18,19 +22,38 @@ struct ActiveAssoc {
     _ctrl_tcp: TcpStream, // must remain open to keep SOCKS5 UDP ASSOCIATE alive
     udp_sock: Arc<UdpSocket>,
     relay_addr: SocketAddr,
+    last_used: Instant,
 }
 
 impl Socks5UdpSession {
     pub fn new(proxy: ProxyConfig) -> Arc<Self> {
         Arc::new(Self {
             proxy,
+            idle_ttl: DEFAULT_UDP_IDLE_TTL,
             state: Mutex::new(None),
         })
     }
 
-    async fn ensure_connected(&self) -> Result<(Arc<UdpSocket>, SocketAddr)> {
+    /// Releases the underlying TCP control + UDP sockets if the session has been idle longer than `idle_ttl`.
+    pub async fn close_if_idle(&self) -> bool {
         let mut guard = self.state.lock().await;
         if let Some(active) = guard.as_ref() {
+            if active.last_used.elapsed() >= self.idle_ttl {
+                *guard = None;
+                debug!(
+                    "Reaped idle SOCKS5 UDP ASSOCIATE sockets for {}:{}",
+                    self.proxy.host, self.proxy.port
+                );
+                return true;
+            }
+        }
+        false
+    }
+
+    async fn ensure_connected(&self) -> Result<(Arc<UdpSocket>, SocketAddr)> {
+        let mut guard = self.state.lock().await;
+        if let Some(active) = guard.as_mut() {
+            active.last_used = Instant::now();
             return Ok((Arc::clone(&active.udp_sock), active.relay_addr));
         }
 
@@ -49,11 +72,12 @@ impl Socks5UdpSession {
             _ctrl_tcp: ctrl_tcp,
             udp_sock,
             relay_addr,
+            last_used: Instant::now(),
         });
         Ok(pair)
     }
 
-    /// Sends a single UDP datagram to `target` via SOCKS5 UDP ASSOCIATE and optionally receives one reply.
+    /// Sends a single UDP datagram to `target` via SOCKS5 UDP ASSOCIATE.
     pub async fn send_datagram(&self, target: &TargetAddr, payload: &[u8]) -> Result<()> {
         if self.proxy.proxy_type != ProxyType::Socks5 {
             return Ok(());
