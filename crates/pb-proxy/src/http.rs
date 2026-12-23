@@ -13,7 +13,15 @@ where
     let authority = match target {
         TargetAddr::Ip(SocketAddr::V4(v4)) => format!("{}:{}", v4.ip(), v4.port()),
         TargetAddr::Ip(SocketAddr::V6(v6)) => format!("[{}]:{}", v6.ip(), v6.port()),
-        TargetAddr::Domain(d, p) => format!("{}:{}", d, p),
+        TargetAddr::Domain(d, p) => {
+            if !pb_core::dns::is_safe_hostname(d) {
+                return Err(ProxyError::Http(format!(
+                    "rejected unsafe target hostname in HTTP CONNECT: {:?}",
+                    d
+                )));
+            }
+            format!("{}:{}", d, p)
+        }
     };
 
     let mut req = format!(
@@ -22,6 +30,15 @@ where
     );
 
     if !proxy.custom_user_agent.is_empty() {
+        if proxy
+            .custom_user_agent
+            .bytes()
+            .any(|b| b == b'\r' || b == b'\n' || b == 0)
+        {
+            return Err(ProxyError::Http(
+                "rejected control characters in custom User-Agent".into(),
+            ));
+        }
         req.push_str(&format!("User-Agent: {}\r\n", proxy.custom_user_agent));
     }
 

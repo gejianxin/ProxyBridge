@@ -26,6 +26,31 @@ impl Default for MultiDomainDnsCache {
     }
 }
 
+/// Canonicalizes IPv4-mapped IPv6 addresses (`::ffff:a.b.c.d`) to their IPv4 form
+/// so dual-stack connections reliably match snooped IPv4 DNS entries.
+pub fn canonicalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+    }
+}
+
+/// Validates that a hostname extracted from untrusted DNS/SNI data is safe to forward
+/// to upstream SOCKS5/HTTP CONNECT proxies (rejects CRLF, spaces, control chars, and IP literals).
+pub fn is_safe_hostname(name: &str) -> bool {
+    if name.is_empty() || name.len() > 253 {
+        return false;
+    }
+    if name.parse::<IpAddr>().is_ok() {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+}
+
 impl MultiDomainDnsCache {
     pub fn new(ttl: Duration) -> Self {
         Self {
@@ -36,12 +61,13 @@ impl MultiDomainDnsCache {
 
     pub fn store(&self, ip: IpAddr, domain: &str) {
         let clean = domain.trim().trim_end_matches('.').to_ascii_lowercase();
-        if clean.is_empty() {
+        if !is_safe_hostname(&clean) {
             return;
         }
+        let key = canonicalize_ip(ip);
         let now = Instant::now();
         let mut map = self.inner.write();
-        let entry = map.entry(ip).or_insert_with(|| DnsEntry {
+        let entry = map.entry(key).or_insert_with(|| DnsEntry {
             domains: VecDeque::with_capacity(MAX_DOMAINS_PER_IP),
             expires_at: now + self.ttl,
         });
@@ -59,9 +85,10 @@ impl MultiDomainDnsCache {
 
     /// Returns the most recently resolved hostname for `ip` (for SOCKS5 ATYP_DOMAIN).
     pub fn lookup_latest(&self, ip: IpAddr) -> Option<String> {
+        let key = canonicalize_ip(ip);
         let now = Instant::now();
         let map = self.inner.read();
-        let entry = map.get(&ip)?;
+        let entry = map.get(&key)?;
         if entry.expires_at <= now {
             return None;
         }
@@ -70,9 +97,10 @@ impl MultiDomainDnsCache {
 
     /// Returns all non-expired hostnames for `ip` (most recent first) for rule evaluation.
     pub fn lookup_all(&self, ip: IpAddr) -> Vec<String> {
+        let key = canonicalize_ip(ip);
         let now = Instant::now();
         let map = self.inner.read();
-        match map.get(&ip) {
+        match map.get(&key) {
             Some(entry) if entry.expires_at > now => entry.domains.iter().rev().cloned().collect(),
             _ => Vec::new(),
         }
@@ -204,5 +232,22 @@ mod tests {
         assert_eq!(cache.lookup_latest(ip).as_deref(), Some("some-cdn-site.org"));
         let all = cache.lookup_all(ip);
         assert_eq!(all, vec!["some-cdn-site.org", "api.openai.com"]);
+    }
+
+    #[test]
+    fn test_ipv4_mapped_ipv6_and_hostname_sanitization() {
+        let cache = MultiDomainDnsCache::default();
+        let v4 = IpAddr::V4(Ipv4Addr::new(104, 18, 2, 3));
+        let v6_mapped = IpAddr::V6(Ipv4Addr::new(104, 18, 2, 3).to_ipv6_mapped());
+
+        cache.store(v4, "api.claude.ai.");
+        assert_eq!(cache.lookup_latest(v6_mapped).as_deref(), Some("api.claude.ai"));
+        assert_eq!(cache.lookup_all(v6_mapped), vec!["api.claude.ai"]);
+
+        // Reject CRLF/header-injection and IP literal hostnames
+        cache.store(v4, "evil.com\r\nX-Injected: 1");
+        cache.store(v4, "evil.com HTTP/1.1");
+        cache.store(v4, "1.2.3.4");
+        assert_eq!(cache.lookup_latest(v4).as_deref(), Some("api.claude.ai"));
     }
 }

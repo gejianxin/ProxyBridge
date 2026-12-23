@@ -1,6 +1,7 @@
 use crate::socks5::{decode_udp_packet, encode_udp_packet, udp_associate};
 use crate::{Result, TargetAddr};
 use pb_core::config::{ProxyConfig, ProxyType};
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -103,6 +104,85 @@ impl Socks5UdpSession {
             }
         }
     }
+
+    /// Returns true if the association is currently inactive (closed or never connected).
+    pub async fn is_closed(&self) -> bool {
+        self.state.lock().await.is_none()
+    }
+}
+
+/// Per-client-socket SOCKS5 UDP ASSOCIATE pool for Full Cone NAT semantics
+/// (upstream #182 parity: games, voice chat, P2P, and QUIC).
+/// Each distinct local client `(ip, port)` receives its own dedicated `Socks5UdpSession`
+/// so inbound replies from any remote peer can traverse back to the originating socket.
+pub struct Socks5UdpSessionPool {
+    proxy: ProxyConfig,
+    idle_ttl: Duration,
+    sessions: Mutex<HashMap<SocketAddr, Arc<Socks5UdpSession>>>,
+}
+
+impl Socks5UdpSessionPool {
+    pub fn new(proxy: ProxyConfig) -> Self {
+        Self::with_idle_ttl(proxy, DEFAULT_UDP_IDLE_TTL)
+    }
+
+    pub fn with_idle_ttl(proxy: ProxyConfig, idle_ttl: Duration) -> Self {
+        Self {
+            proxy,
+            idle_ttl,
+            sessions: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Returns the dedicated `Socks5UdpSession` for `client_src`, creating one if needed.
+    pub async fn get_or_create(&self, client_src: SocketAddr) -> Arc<Socks5UdpSession> {
+        let mut map = self.sessions.lock().await;
+        Arc::clone(map.entry(client_src).or_insert_with(|| {
+            Arc::new(Socks5UdpSession {
+                proxy: self.proxy.clone(),
+                idle_ttl: self.idle_ttl,
+                state: Mutex::new(None),
+            })
+        }))
+    }
+
+    /// Sends a UDP datagram on behalf of `client_src` using its dedicated Full Cone NAT association.
+    pub async fn send_from(
+        &self,
+        client_src: SocketAddr,
+        target: &TargetAddr,
+        payload: &[u8],
+    ) -> Result<()> {
+        let session = self.get_or_create(client_src).await;
+        session.send_datagram(target, payload).await
+    }
+
+    /// Reaps all idle per-socket associations and removes closed entries from the pool.
+    pub async fn reap_idle(&self) -> usize {
+        let snapshot: Vec<(SocketAddr, Arc<Socks5UdpSession>)> = {
+            let map = self.sessions.lock().await;
+            map.iter().map(|(&k, v)| (k, Arc::clone(v))).collect()
+        };
+        let mut reaped = 0usize;
+        let mut to_remove = Vec::new();
+        for (addr, session) in snapshot {
+            if session.close_if_idle().await || session.is_closed().await {
+                to_remove.push(addr);
+                reaped += 1;
+            }
+        }
+        if !to_remove.is_empty() {
+            let mut map = self.sessions.lock().await;
+            for addr in to_remove {
+                map.remove(&addr);
+            }
+        }
+        reaped
+    }
+
+    pub async fn active_count(&self) -> usize {
+        self.sessions.lock().await.len()
+    }
 }
 
 #[cfg(test)]
@@ -122,5 +202,36 @@ mod tests {
         let (decoded_dom, payload2) = decode_udp_packet(&pkt2).unwrap();
         assert_eq!(decoded_dom.port(), 443);
         assert_eq!(payload2, b"quic-init");
+    }
+
+    #[tokio::test]
+    async fn test_per_socket_udp_pool_isolation_and_reap() {
+        let proxy = ProxyConfig {
+            id: 1,
+            name: "test".into(),
+            proxy_type: ProxyType::Socks5,
+            host: "127.0.0.1".into(),
+            port: 1080,
+            username: String::new(),
+            password: String::new(),
+            send_domain_to_proxy: true,
+            custom_user_agent: String::new(),
+        };
+        let pool = Socks5UdpSessionPool::new(proxy);
+        let c1: SocketAddr = "127.0.0.1:40001".parse().unwrap();
+        let c2: SocketAddr = "127.0.0.1:40002".parse().unwrap();
+
+        let s1 = pool.get_or_create(c1).await;
+        let s1_again = pool.get_or_create(c1).await;
+        let s2 = pool.get_or_create(c2).await;
+
+        assert!(Arc::ptr_eq(&s1, &s1_again));
+        assert!(!Arc::ptr_eq(&s1, &s2));
+        assert_eq!(pool.active_count().await, 2);
+
+        // Unconnected sessions are reaped cleanly
+        let reaped = pool.reap_idle().await;
+        assert_eq!(reaped, 2);
+        assert_eq!(pool.active_count().await, 0);
     }
 }

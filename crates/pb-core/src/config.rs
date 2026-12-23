@@ -192,7 +192,111 @@ impl Default for Profile {
     }
 }
 
+/// Parsed result from a pasted proxy URL such as `socks5://user:pass@127.0.0.1:7898`
+/// or a bare `host:port`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedProxyUrl {
+    pub proxy_type: ProxyType,
+    pub host: String,
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl ProxyConfig {
+    /// Parses `socks5://[user:pass@]host:port`, `socks5h://...`, `socks4://...`, `http://...`,
+    /// or a bare `host:port` (using `default_type`). Pure text parsing — performs no network/DNS I/O.
+    pub fn parse_url(input: &str, default_type: ProxyType) -> Option<ParsedProxyUrl> {
+        const MAX_LEN: usize = 2048;
+        let trimmed = input.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_LEN
+            || trimmed.bytes().any(|b| b.is_ascii_control() || b == b' ')
+        {
+            return None;
+        }
+
+        let (proxy_type, rest) = if let Some((scheme, after)) = trimmed.split_once("://") {
+            let pt = match scheme.to_ascii_lowercase().as_str() {
+                "socks5" | "socks5h" => ProxyType::Socks5,
+                "socks4" | "socks4a" => ProxyType::Socks4,
+                "http" => ProxyType::Http,
+                _ => return None,
+            };
+            (pt, after)
+        } else {
+            (default_type, trimmed)
+        };
+
+        // Strip optional trailing "/" only; reject paths, query strings, and fragments.
+        let authority = rest.strip_suffix('/').unwrap_or(rest);
+        if authority.is_empty()
+            || authority.contains('/')
+            || authority.contains('?')
+            || authority.contains('#')
+        {
+            return None;
+        }
+
+        let (username, password, hostport) = if let Some((userinfo, hp)) = authority.rsplit_once('@')
+        {
+            if let Some((u, p)) = userinfo.split_once(':') {
+                (u.to_string(), p.to_string(), hp)
+            } else {
+                (userinfo.to_string(), String::new(), hp)
+            }
+        } else {
+            (String::new(), String::new(), authority)
+        };
+
+        let (host, port_str) = if let Some(after_open) = hostport.strip_prefix('[') {
+            let (v6, after_close) = after_open.split_once(']')?;
+            let port_s = after_close.strip_prefix(':')?;
+            (v6, port_s)
+        } else {
+            let (h, p) = hostport.rsplit_once(':')?;
+            if h.contains(':') {
+                return None; // unbracketed IPv6
+            }
+            (h, p)
+        };
+
+        if host.is_empty() {
+            return None;
+        }
+        let port: u16 = port_str.parse().ok()?;
+        if port == 0 {
+            return None;
+        }
+
+        Some(ParsedProxyUrl {
+            proxy_type,
+            host: host.to_string(),
+            port,
+            username,
+            password,
+        })
+    }
+}
+
 impl Profile {
+    /// Returns `(rules_referencing, chains_referencing, is_default_proxy)` for `proxy_id`.
+    /// Used to warn before deleting a proxy that rules or chains still depend on.
+    pub fn proxy_usage_counts(&self, proxy_id: u32) -> (usize, usize, bool) {
+        let rules_using = self
+            .rules
+            .iter()
+            .filter(|r| r.action == RuleAction::Proxy && r.proxy_config_id == proxy_id)
+            .count();
+        let chains_using = self
+            .chains
+            .iter()
+            .filter(|c| c.proxy_ids.contains(&proxy_id))
+            .count();
+        let is_default = self.default_proxy_id == proxy_id;
+        (rules_using, chains_using, is_default)
+    }
+
     pub fn find_proxy(&self, id: u32) -> Option<&ProxyConfig> {
         if id != 0 {
             if let Some(p) = self.proxies.iter().find(|p| p.id == id) {
@@ -226,5 +330,65 @@ impl Profile {
             }
         }
         self.proxies.first().map(ProxyTarget::Single)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_proxy_url() {
+        let p = ProxyConfig::parse_url("socks5://alice:s3cr3t@127.0.0.1:1080", ProxyType::Http)
+            .unwrap();
+        assert_eq!(p.proxy_type, ProxyType::Socks5);
+        assert_eq!(p.host, "127.0.0.1");
+        assert_eq!(p.port, 1080);
+        assert_eq!(p.username, "alice");
+        assert_eq!(p.password, "s3cr3t");
+
+        let p2 = ProxyConfig::parse_url("http://[::1]:8080/", ProxyType::Socks5).unwrap();
+        assert_eq!(p2.proxy_type, ProxyType::Http);
+        assert_eq!(p2.host, "::1");
+        assert_eq!(p2.port, 8080);
+
+        let p3 = ProxyConfig::parse_url("127.0.0.1:7898", ProxyType::Socks5).unwrap();
+        assert_eq!(p3.proxy_type, ProxyType::Socks5);
+        assert_eq!(p3.host, "127.0.0.1");
+        assert_eq!(p3.port, 7898);
+
+        assert!(ProxyConfig::parse_url("https://example.com:443", ProxyType::Socks5).is_none());
+        assert!(ProxyConfig::parse_url("socks5://host:0", ProxyType::Socks5).is_none());
+        assert!(ProxyConfig::parse_url("socks5://host:1080\r\n", ProxyType::Socks5).is_some()); // trimmed
+        assert!(ProxyConfig::parse_url("socks5://ho st:1080", ProxyType::Socks5).is_none());
+        assert!(ProxyConfig::parse_url("socks5://host:1080/path", ProxyType::Socks5).is_none());
+    }
+
+    #[test]
+    fn test_proxy_usage_counts() {
+        let mut prof = Profile::default();
+        prof.default_proxy_id = 100;
+        prof.rules.push(Rule {
+            id: 1,
+            name: "r1".into(),
+            process_names: "*".into(),
+            target_hosts: "*".into(),
+            target_domains: "*.example.com".into(),
+            target_ports: "*".into(),
+            protocol: RuleProtocol::Both,
+            action: RuleAction::Proxy,
+            proxy_config_id: 100,
+            localhost_via_proxy: false,
+            enabled: true,
+        });
+        prof.chains.push(ProxyChain {
+            id: 200,
+            name: "c1".into(),
+            chain_type: ChainType::Simple,
+            proxy_ids: vec![100, 101],
+        });
+        assert_eq!(prof.proxy_usage_counts(100), (1, 1, true));
+        assert_eq!(prof.proxy_usage_counts(101), (0, 1, false));
+        assert_eq!(prof.proxy_usage_counts(999), (0, 0, false));
     }
 }

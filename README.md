@@ -1,10 +1,10 @@
-# ProxyBridge (Rust Edition — v5.0)
+# ProxyBridge (Rust Edition — v5.2)
 
 <p align="center">
   <img src="img/logo.png" alt="ProxyBridge Logo" width="260" />
 </p>
 
-ProxyBridge v5.0 is a **pure-Rust, cross-platform universal proxy client** featuring a **dual-mode interception architecture** (Native Transparent Interception + Virtual TUN with Fake-IP), an O(L) pre-compiled domain suffix matcher, multi-domain DNS snooping, TLS SNI / HTTP Host fallback sniffing, and native dual-format rule support (Proxifier `.ppx`/`.xml` & ProxyBridge `.pbprofile`/`.json`).
+ProxyBridge v5.2 is a **pure-Rust, cross-platform universal proxy client** featuring a **dual-mode interception architecture** (Native Transparent Interception + Virtual TUN with Fake-IP), an O(L) pre-compiled domain suffix matcher, multi-domain DNS snooping (with IPv4-mapped IPv6 canonicalization & hostname CRLF injection hardening), per-socket SOCKS5 UDP ASSOCIATE Full Cone NAT, TLS SNI / HTTP Host fallback sniffing, Proxy Chains, and native dual-format rule support (Proxifier `.ppx`/`.xml` & ProxyBridge `.pbprofile`/`.json`).
 
 ## Architecture (Cargo Workspace)
 
@@ -28,7 +28,11 @@ proxybridge/
 - **High-Performance Rule Engine (`pb-core`)**:
   - Pre-compiles thousands of rules (such as merged GFWList + Proxifier rules) into hash-based exact/suffix sets (`O(L)` zero-allocation lookup) plus glob wildcard fallback.
 - **CDN-Safe Multi-Domain DNS Cache + TLS SNI Sniffing**:
-  - Stores up to 8 hostnames per IP to prevent shared CDN IP overwrites, with automatic TLS ClientHello SNI and HTTP `Host` header fallback when DoH/DoT or cached OS DNS bypasses port-53 snooping.
+  - Stores up to 8 hostnames per IP to prevent shared CDN IP overwrites, canonicalizes IPv4-mapped IPv6 (`::ffff:a.b.c.d`) addresses, validates DNS/HTTP CONNECT hostnames against CRLF injection, and falls back to TLS ClientHello SNI and HTTP `Host` header sniffing.
+- **Per-Socket SOCKS5 UDP ASSOCIATE (Full Cone NAT)**:
+  - `Socks5UdpSessionPool` isolates UDP associations per client socket with automatic idle handle reaping for games, voice, P2P, and QUIC.
+- **Modern GUI (`pb-gui`)**:
+  - Light/Dark theme switching, one-click Proxy URL paste (`socks5://`, `socks4://`, `http://`), in-use proxy deletion warnings, rule reordering & live match tester, and granular connection log filters (Action & TCP/UDP).
 - **Native Dual Format Support**:
   - Directly load, validate, test, run, and convert between Proxifier XML (`.ppx` / `.xml`) and ProxyBridge JSON (`.pbprofile` / `.json`).
 

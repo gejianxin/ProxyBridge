@@ -166,6 +166,7 @@ impl IpMatcher {
     }
 
     fn is_match(&self, ip: IpAddr) -> bool {
+        let ip = crate::dns::canonicalize_ip(ip);
         for p in &self.patterns {
             match p {
                 IpPattern::Exact(target) if *target == ip => return true,
@@ -543,5 +544,14 @@ mod tests {
             false,
         );
         assert_eq!(d4.action, RuleAction::Direct);
+    }
+
+    #[test]
+    fn test_ip_matcher_ipv4_mapped_ipv6() {
+        let m = IpMatcher::compile("10.0.0.0/8; 192.168.1.*").unwrap();
+        let mapped = IpAddr::V6(Ipv4Addr::new(192, 168, 1, 42).to_ipv6_mapped());
+        assert!(m.is_match(mapped));
+        let other = IpAddr::V6(Ipv4Addr::new(8, 8, 8, 8).to_ipv6_mapped());
+        assert!(!m.is_match(other));
     }
 }

@@ -55,6 +55,23 @@ impl SharedLogs {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogActionFilter {
+    All,
+    Proxy,
+    Direct,
+    DirectNoRule,
+    Block,
+    WarnErr,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LogProtoFilter {
+    All,
+    Tcp,
+    Udp,
+}
+
 struct ProxyBridgeApp {
     rt: Arc<tokio::runtime::Runtime>,
     dark_mode: bool,
@@ -87,6 +104,9 @@ struct ProxyBridgeApp {
     new_proxy_user: String,
     new_proxy_pass: String,
     new_proxy_ua: String,
+    paste_proxy_url: String,
+    paste_proxy_err: String,
+    pending_delete_proxy: Option<usize>,
 
     new_chain_name: String,
     new_chain_type: ChainType,
@@ -100,6 +120,8 @@ struct ProxyBridgeApp {
 
     log_font_size: f32,
     log_filter: String,
+    log_action_filter: LogActionFilter,
+    log_proto_filter: LogProtoFilter,
     rule_search: String,
 
     match_domain: String,
@@ -188,6 +210,9 @@ impl ProxyBridgeApp {
             new_proxy_user: String::new(),
             new_proxy_pass: String::new(),
             new_proxy_ua: String::new(),
+            paste_proxy_url: String::new(),
+            paste_proxy_err: String::new(),
+            pending_delete_proxy: None,
             new_chain_name: "Failover Chain".into(),
             new_chain_type: ChainType::Redundancy,
             new_chain_ids: "100".into(),
@@ -198,6 +223,8 @@ impl ProxyBridgeApp {
             down_history_kbps: VecDeque::from(vec![0.0; 60]),
             log_font_size: 12.5,
             log_filter: String::new(),
+            log_action_filter: LogActionFilter::All,
+            log_proto_filter: LogProtoFilter::All,
             rule_search: String::new(),
             match_domain: "api.claude.ai".into(),
             match_process: "curl.exe".into(),
@@ -713,7 +740,62 @@ impl ProxyBridgeApp {
                     });
             }
             if let Some(i) = remove_idx {
-                self.profile.proxies.remove(i);
+                let pid = self.profile.proxies[i].id;
+                let (rules_using, chains_using, is_default) = self.profile.proxy_usage_counts(pid);
+                if rules_using > 0 || chains_using > 0 || is_default {
+                    self.pending_delete_proxy = Some(i);
+                } else {
+                    self.profile.proxies.remove(i);
+                    self.pending_delete_proxy = None;
+                }
+            }
+
+            if let Some(pending_idx) = self.pending_delete_proxy {
+                if let Some((pid, host, port)) = self
+                    .profile
+                    .proxies
+                    .get(pending_idx)
+                    .map(|pr| (pr.id, pr.host.clone(), pr.port))
+                {
+                    let (rules_using, chains_using, is_default) = self.profile.proxy_usage_counts(pid);
+                    ui.add_space(6.0);
+                    egui::Frame::none()
+                        .fill(p.rose_soft)
+                        .stroke(Stroke::new(1.0_f32, p.rose))
+                        .rounding(egui::Rounding::same(8.0))
+                        .inner_margin(Margin::symmetric(12.0, 8.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "警告: 代理 #{} ({}:{}) 正在被 {} 条规则、{} 条代理链{}引用，删除后相关流量将回退直连或阻断！",
+                                        pid,
+                                        host,
+                                        port,
+                                        rules_using,
+                                        chains_using,
+                                        if is_default { "（且为默认代理）" } else { "" }
+                                    ))
+                                    .color(p.rose)
+                                    .strong()
+                                    .size(12.0),
+                                );
+                                if ui.button("确认删除").clicked() {
+                                    self.profile.proxies.remove(pending_idx);
+                                    if self.profile.default_proxy_id == pid {
+                                        self.profile.default_proxy_id = self.profile.proxies.first().map(|x| x.id).unwrap_or(0);
+                                    }
+                                    self.logs.push(format!("[WARN] Deleted in-use proxy #{}", pid));
+                                    self.pending_delete_proxy = None;
+                                }
+                                if ui.button("取消").clicked() {
+                                    self.pending_delete_proxy = None;
+                                }
+                            });
+                        });
+                } else {
+                    self.pending_delete_proxy = None;
+                }
             }
 
             let test_msg = self.proxy_test_status.lock().clone();
@@ -724,6 +806,31 @@ impl ProxyBridgeApp {
             }
 
             ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                ui.label(RichText::new("快捷粘贴 URL:").color(p.text_secondary).size(12.0));
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.paste_proxy_url)
+                        .hint_text("socks5://user:pass@127.0.0.1:7898 或 http://host:port")
+                        .desired_width(300.0),
+                );
+                if ui.button("解析并填充").clicked() {
+                    if let Some(parsed) = ProxyConfig::parse_url(&self.paste_proxy_url, self.new_proxy_type) {
+                        self.new_proxy_type = parsed.proxy_type;
+                        self.new_proxy_host = parsed.host;
+                        self.new_proxy_port = parsed.port.to_string();
+                        self.new_proxy_user = parsed.username;
+                        self.new_proxy_pass = parsed.password;
+                        self.paste_proxy_err.clear();
+                    } else {
+                        self.paste_proxy_err = "无效代理 URL（支持 socks5/socks4/http://[user:pass@]host:port）".into();
+                    }
+                }
+            });
+            if !self.paste_proxy_err.is_empty() {
+                ui.label(RichText::new(&self.paste_proxy_err).color(p.rose).size(11.5));
+            }
+
+            ui.add_space(6.0);
             ui.horizontal(|ui| {
                 ui.selectable_value(&mut self.new_proxy_type, ProxyType::Socks5, "SOCKS5");
                 ui.selectable_value(&mut self.new_proxy_type, ProxyType::Socks4, "SOCKS4");
@@ -1009,7 +1116,22 @@ impl ProxyBridgeApp {
                 );
             });
         });
-        ui.add_space(10.0);
+        ui.add_space(6.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("动作过滤:").color(p.text_secondary).size(12.0));
+            ui.selectable_value(&mut self.log_action_filter, LogActionFilter::All, "全部");
+            ui.selectable_value(&mut self.log_action_filter, LogActionFilter::Proxy, "PROXY");
+            ui.selectable_value(&mut self.log_action_filter, LogActionFilter::Direct, "DIRECT");
+            ui.selectable_value(&mut self.log_action_filter, LogActionFilter::DirectNoRule, "Direct (no rule)");
+            ui.selectable_value(&mut self.log_action_filter, LogActionFilter::Block, "BLOCK");
+            ui.selectable_value(&mut self.log_action_filter, LogActionFilter::WarnErr, "WARN/ERR");
+            ui.separator();
+            ui.label(RichText::new("协议:").color(p.text_secondary).size(12.0));
+            ui.selectable_value(&mut self.log_proto_filter, LogProtoFilter::All, "All");
+            ui.selectable_value(&mut self.log_proto_filter, LogProtoFilter::Tcp, "TCP");
+            ui.selectable_value(&mut self.log_proto_filter, LogProtoFilter::Udp, "UDP");
+        });
+        ui.add_space(8.0);
 
         egui::Frame::none()
             .fill(p.bg_sidebar)
@@ -1018,13 +1140,35 @@ impl ProxyBridgeApp {
             .inner_margin(Margin::same(12.0))
             .show(ui, |ui| {
                 let q = self.log_filter.trim().to_ascii_lowercase();
+                let action_f = self.log_action_filter;
+                let proto_f = self.log_proto_filter;
                 let lines: Vec<String> = self.logs.lines.lock().iter().cloned().collect();
                 egui::ScrollArea::vertical()
                     .stick_to_bottom(true)
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         for line in &lines {
-                            if !q.is_empty() && !line.to_ascii_lowercase().contains(&q) {
+                            let lower = line.to_ascii_lowercase();
+                            if !q.is_empty() && !lower.contains(&q) {
+                                continue;
+                            }
+                            let action_ok = match action_f {
+                                LogActionFilter::All => true,
+                                LogActionFilter::Proxy => lower.contains("proxy") || lower.contains("chain"),
+                                LogActionFilter::Direct => lower.contains("direct"),
+                                LogActionFilter::DirectNoRule => lower.contains("default direct") || lower.contains("no rule"),
+                                LogActionFilter::Block => lower.contains("block"),
+                                LogActionFilter::WarnErr => lower.contains("[warn]") || lower.contains("[error]"),
+                            };
+                            if !action_ok {
+                                continue;
+                            }
+                            let proto_ok = match proto_f {
+                                LogProtoFilter::All => true,
+                                LogProtoFilter::Tcp => lower.contains("tcp"),
+                                LogProtoFilter::Udp => lower.contains("udp"),
+                            };
+                            if !proto_ok {
                                 continue;
                             }
                             let col = if line.contains("[ERROR]") {
